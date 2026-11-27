@@ -303,6 +303,7 @@ body { min-height: 100vh; min-height: 100dvh; }
   font-size: 12px; color: var(--txt-2); line-height: 1.55;
 }
 .pick-reason b { color: var(--txt-1); font-weight: 600; }
+.pick-reason .risk-note { color: var(--down); font-weight: 600; }
 
 .pick-actions { display: flex; gap: 8px; margin-top: 11px; }
 .btn {

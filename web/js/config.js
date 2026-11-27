@@ -8,7 +8,7 @@
 
 export const DEFAULT_SETTINGS = {
   capital: 50000,          // 本金
-  strategy: 'balanced',    // balanced | momentum | reversal | dragon | limitup
+  strategy: 'balanced',    // balanced | momentum | reversal | dragon | limitup | emotionRelay
   maxMarketCap: 800,       // 亿元（旧字段，仅用于把老用户的设置迁移进 filterConfig）
   minMarketCap: 20,        // 亿元（同上）
   maxPicks: 5,

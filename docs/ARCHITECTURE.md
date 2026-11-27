@@ -68,9 +68,9 @@ boot()
          └─ market.analyzeMarket()      四维打分 → 档位
      └─ engine.analyze(state)
          ├─ mainline.annotatePool()     主线门槛（Top20 且非退潮）
-         ├─ api.fetchKlines()           五策略配额抽样日 K（并发池）
+         ├─ api.fetchKlines()           六策略配额抽样日 K（并发池）
          ├─ strategy.applyStage1()      策略专属门槛 · 快照初筛
-         ├─ indicators.computeFactors() 8 个因子
+         ├─ indicators.computeFactors() 技术因子 + 近 20 日涨停次数
          ├─ strategy.computeLeader()    全市场关注度 / 活跃度 / 龙头度
          ├─ strategy.applyStage2()      策略专属门槛 · K 线因子精筛
          ├─ strategy.relaxStage2()      极端行情保底放宽
@@ -128,6 +128,7 @@ boot()
 | `reversal` | 超跌反弹 | `dd`, `rsi`, `atrp` | 深度回撤 + 超卖反抽 |
 | `dragon` | 龙头战法 | `atrp` | 全市场评估；**关注度 (20%)** + **活跃度 (20%)**，并以全市场龙头度 ≥ 60 为门槛 |
 | `limitup` | 涨停板战法 | `atrp` | 活跃度、封板强度、异动时机与连板高度 |
+| `emotionRelay` | 情绪接力交易模式 | `rsi`, `atrp` | 完整日K量能确认、趋势与短中期动量共振、近 20 日涨停情绪、回撤控制 |
 
 反向因子在 `crossSectionNormalize(rows, keys, reverseKeys)` 里取 `100 - pct`：
 即数值越低分越高（如 RSI 低 = 超卖 = 好）。注意 `dragon` 策略的 `rsi` 不做反向处理（龙头追强势）。
@@ -137,16 +138,17 @@ boot()
 1. **基础过滤（共用 10 道，可配置）**：停牌 → ST/退市 → 低价 ≤2 元 → 市值不在 [min,max] → 换手率 <0.5% → 涨停/一字板 → 跌停 → 创业板（可关） → 一手成本超预算 → 非沪深标的。成交额由策略门槛控制。
 2. **主线门槛（共用）**：所属板块入围近一周主线 Top20 且非退潮 Top10。
 3. **策略专属门槛（`strategy.js` `STRATEGY_FILTERS`）**：
-   - Stage 1（快照初筛）：按策略特质过滤成交额、换手、量比、市值及主线排名；
-   - Stage 2（K 线因子门槛）：过滤均线形态、动量、回撤及龙头度等深度因子。
-   - 保底放宽（`relaxStage2`）：避免极值行情空池，自动降级保底。
+   - Stage 1（快照初筛）：按策略特质过滤成交额、换手、市值及主线排名；
+   - Stage 2（K 线因子门槛）：过滤均线形态、动量、回撤、量能及龙头度等深度因子。
+   - 保底放宽（`relaxStage2`）：常规策略可自动降级；情绪接力保留完整信号门槛，不用放宽规则制造候选。
+   - 情绪接力盘中只用最近已收盘日K计算技术因子，避开未完成日成交量造成的量能偏差。
 
 ### 4.3 设置项（`store.js` `DEFAULT_SETTINGS`）
 
 ```js
 {
   capital: 50000,          // 本金
-  strategy: 'balanced',    // balanced | momentum | reversal | dragon | limitup
+  strategy: 'balanced',    // balanced | momentum | reversal | dragon | limitup | emotionRelay
   maxMarketCap: 800,       // 亿元（总市值口径 f20）
   minMarketCap: 20,        // 亿元
   maxPicks: 5,
@@ -207,12 +209,12 @@ boot()
 三层，全部不需要人工点界面：
 
 1. **离线单元**（`node tools/selftest.mjs`）：断言数量以运行结果为准，覆盖基础过滤、
-   五套策略专属门槛（Stage1/Stage2）与保底放宽、主线打分、四维打分、13 个因子、分位标准化、
+   六套策略专属门槛（Stage1/Stage2）与保底放宽、主线打分、四维打分、技术因子（含近 20 日涨停次数）、分位标准化、
    委托价/股数/止损止盈/费用、条件单文本、K 线解析、过滤条件阈值上下限。
 2. **联网全链路**（`--live`）：真实拉东财数据跑完整链路，打印当日推荐供人工核对。
    **上游限流时会主动跳过依赖它的断言并说明原因**，这是刻意设计，不是掩盖失败。
 3. **真浏览器 E2E**（`tools/e2e-browser.mjs --live`）：iPhone 14 Pro 视口，5 个 Tab 渲染、
-   manifest/图标/SW/IndexedDB、五策略选项与过滤明细分组、图表组件切换与定时刷新、无横向溢出、深色主题、无页面异常。
+   manifest/图标/SW/IndexedDB、六策略选项与过滤明细分组、图表组件切换与定时刷新、无横向溢出、深色主题、无页面异常。
    也可加 `--url https://hss-lqdl.github.io/stock-advisor/` 直接对线上站点跑。
 
 判定标准统一是**失败 0 项**，而不是"项数等于某个固定值"——项数会随上游可用性浮动。

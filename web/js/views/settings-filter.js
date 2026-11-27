@@ -258,14 +258,14 @@ export function buildFilterEditorCard(s, ctx) {
     body.append(bar);
     body.append(el('div', {
       class: 'dim tiny mt10',
-      text: '每一道过滤条件都可以单独关闭或改阈值；五个策略各自拥有独立的专属门槛。'
+      text: '每一道过滤条件都可以单独关闭或改阈值；六个策略各自拥有独立的专属门槛。'
         + '默认条件不能删除（只能关闭），自定义条件可以随时删除。改动即时生效。',
     }));
 
     // 1. 基础过滤
     body.append(listBlock(
       '基础过滤（所有策略共用）',
-      '先在全市场里筛出可交易的股票池，五个策略共用这一步',
+      '先在全市场里筛出可交易的股票池，六个策略共用这一步',
       () => work.base,
       (l) => { work.base = l; },
     ));

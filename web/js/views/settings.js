@@ -480,7 +480,7 @@ export async function renderSettings(root, ctx) {
       }));
     }
 
-    // 五策略初筛候选对比
+    // 各策略初筛候选对比
     const counts = ctx.result.strategyPoolCounts;
     if (counts && typeof counts === 'object') {
       filterCard.append(el('div', { class: 'sec-title mt14', text: '各策略初筛候选数对比' }));

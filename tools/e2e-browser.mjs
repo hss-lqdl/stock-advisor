@@ -275,20 +275,40 @@ async function main() {
           const sel = document.querySelector('select');
           const opts = sel ? [...sel.options].map((o) => ({ val: o.value, text: o.text })) : [];
           const hasDragon = opts.some((o) => o.val === 'dragon' && o.text.includes('龙头战法'));
+          const hasEmotionRelay = opts.some((o) => o.val === 'emotionRelay' && o.text.includes('情绪接力交易模式'));
           const secRows = document.querySelectorAll('#tab-settings .tbl tr.row-sec');
           const titles = [...document.querySelectorAll('#tab-settings .card-title')].map((c) => (c.innerText || '').trim());
           const filterTitle = titles.find((t) => t.includes('股票池过滤明细'));
           return {
             optCount: opts.length,
             hasDragon,
+            hasEmotionRelay,
             secRowCount: secRows.length,
             hasFilterTitle: !!filterTitle,
             filterTitleText: filterTitle || '',
           };
         });
-        ok('设置页策略下拉包含「龙头战法」（4 种策略）', setCheck.optCount >= 4 && setCheck.hasDragon, `选项数 ${setCheck.optCount}，含龙头=${setCheck.hasDragon}`);
+        ok('设置页策略下拉包含「龙头战法」', setCheck.optCount >= 6 && setCheck.hasDragon, `选项数 ${setCheck.optCount}，含龙头=${setCheck.hasDragon}`);
+        ok('设置页策略下拉包含「情绪接力交易模式」',
+          setCheck.hasEmotionRelay, `含情绪接力=${setCheck.hasEmotionRelay}`);
         ok('过滤明细卡片标题包含当前策略名', setCheck.hasFilterTitle, setCheck.filterTitleText);
         ok('过滤明细表格包含阶段分组小标题', setCheck.secRowCount >= 2, `分组行数 ${setCheck.secRowCount}`);
+        const relayGateCheck = await page.evaluate(() => {
+          const sel = document.querySelector(
+            '#tab-settings select[aria-label="要编辑哪个策略的过滤条件"]'
+          );
+          if (!sel) return { found: false, hasCompleteBarVolume: false };
+          sel.value = 'emotionRelay';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          const editor = document.querySelector('#settingsContent .settings-filter-editor');
+          return {
+            found: true,
+            hasCompleteBarVolume: !!editor && editor.innerText.includes('最近完整日K量能确认'),
+          };
+        });
+        ok('情绪接力因子门槛展示完整日K量能确认',
+          relayGateCheck.found && relayGateCheck.hasCompleteBarVolume,
+          JSON.stringify(relayGateCheck));
 
         section('桌面与移动端自适应');
         await page.evaluate(() => document.querySelector('.tab-btn[data-tab="today"]').click());

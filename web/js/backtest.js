@@ -4,14 +4,14 @@
    ============================================================ */
 
 import { computeFactors } from './indicators.js';
-import { scoreCandidates, applyPortfolioConstraints } from './strategy.js';
+import { scoreCandidates, applyPortfolioConstraints, applyStage2 } from './strategy.js';
 
 /**
  * 在「历史某一天」上重算因子。
  * @param {object} kl 完整 K 线
  * @param {number} idx 该天的下标
  */
-function factorsAt(kl, idx) {
+function factorsAt(kl, idx, code) {
   if (idx < 70) return null;
   const sub = {
     dates: kl.dates,
@@ -23,7 +23,7 @@ function factorsAt(kl, idx) {
     amt: kl.amt,
     n: idx + 1,
   };
-  const f = computeFactors(sub);
+  const f = computeFactors(sub, code);
   if (!f) return null;
   return f;
 }
@@ -68,7 +68,7 @@ export function runBacktest(opt = {}) {
     for (const s of stocks) {
       const kl = klines.get(String(s.code));
       if (!kl || kl.n <= d + holdDays) continue;
-      const f = factorsAt(kl, d);
+      const f = factorsAt(kl, d, s.code);
       if (!f) continue;
       // 当天必须有成交（vol > 0）
       if (!(kl.vol[d] > 0)) continue;
@@ -76,8 +76,12 @@ export function runBacktest(opt = {}) {
     }
     if (rows.length < topN * 3) continue;
 
+    // 情绪接力只回测历史上确实满足的 K 线门槛，不用放宽规则制造虚假信号。
+    const candidates = strategy === 'emotionRelay' ? applyStage2(rows, strategy) : rows;
+    if (!candidates.length) continue;
+
     // 2. 打分
-    const scored = scoreCandidates(rows, strategy);
+    const scored = scoreCandidates(candidates, strategy);
     const picks = applyPortfolioConstraints(scored, topN, {
       maxPerIndustry: 2,
       maxPerBoard: 2,

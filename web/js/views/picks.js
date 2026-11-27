@@ -344,7 +344,7 @@ export function renderPicks(root, ctx) {
   // 策略说明（按当前生效策略的因子权重自动生成，切换策略后随之变化）
   const stKey = r.strategy || 'balanced';
   const stDef = getStrategy(stKey);
-  root.append(el('div', { class: 'card' }, [
+  const strategyCard = el('div', { class: 'card' }, [
     el('div', { class: 'card-hd' }, [
       el('div', { class: 'card-title', text: '本次评分策略' }),
       el('div', { class: 'card-sub', text: stDef.name }),
@@ -355,5 +355,12 @@ export function renderPicks(root, ctx) {
       text: `专属门槛：快照 ${(r.strategyFilters && r.strategyFilters.stage1 || []).join('、') || '无'}`
         + `；因子 ${(r.strategyFilters && r.strategyFilters.stage2 || []).join('、') || '无'}`,
     }),
-  ]));
+  ]);
+  if (stKey === 'emotionRelay') {
+    strategyCard.append(el('div', {
+      class: 'disclaimer mt10',
+      text: '盘中技术因子只采用最近一个已收盘日K；量能门槛要求该日K量比 ≥ 1。关键条件不满足时不放宽推荐，并对高 RSI / 高 ATR 标注风险。',
+    }));
+  }
+  root.append(strategyCard);
 }

@@ -3,6 +3,8 @@
    全部基于 Float64Array，单次计算 ~1-2ms
    ============================================================ */
 
+import { limitPct } from './filters.js';
+
 /**
  * 简单移动平均（取最后一个点）
  */
@@ -112,12 +114,16 @@ export function slopePct(close, n, idx) {
 /**
  * 计算一只股票的全部技术因子。
  * @param {object} kl { open, close, high, low, vol, n }
+ * @param {number} [endIndex] 最后一个完整交易日下标；省略时使用最后一根 K 线
  * @returns {object|null}
  */
-export function computeFactors(kl) {
-  if (!kl || !kl.n || kl.n < 70) return null;
+export function computeFactors(kl, code = '', endIndex) {
+  if (!kl || !kl.n) return null;
   const { close, high, low, vol } = kl;
-  const i = kl.n - 1;
+  const i = Number.isInteger(endIndex)
+    ? Math.min(endIndex, kl.n - 1)
+    : kl.n - 1;
+  if (i < 69) return null;
 
   const c = close[i];
   if (!isFinite(c) || c <= 0) return null;
@@ -135,6 +141,13 @@ export function computeFactors(kl) {
   const dd = drawdownFromHigh(high, 60, i);
   const vr = volumeRatio(vol, 5, i);
   const slope20 = slopePct(close, 20, i);
+  const limitUpThreshold = limitPct(code) * 100 - 0.3;
+  let limitUpCount20 = 0;
+  for (let k = Math.max(1, i - 19); k <= i; k++) {
+    if (close[k - 1] > 0 && (close[k] / close[k - 1] - 1) * 100 >= limitUpThreshold) {
+      limitUpCount20++;
+    }
+  }
 
   const trend = (c / ma20 - 1) + (c / ma60 - 1);
   const atrp = c > 0 ? atr / c : NaN;
@@ -160,7 +173,7 @@ export function computeFactors(kl) {
     ma5, ma10, ma20, ma60,
     rsi, atr, atrp, vol20,
     mom5, mom10, mom20,
-    dd, vr, slope20, trend, maAlign,
+    dd, vr, slope20, limitUpCount20, trend, maAlign,
     maAlignPct: maAlign / 3,
     // 短期是否强于中期（用于趋势过滤）
     aboveMa20: c > ma20,

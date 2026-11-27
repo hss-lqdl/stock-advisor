@@ -459,7 +459,7 @@ async function openStock(code) {
   // 因子（若缓存里没有则现算；反向因子按当前策略标注，口径与打分一致）
   let factors = stock.factors;
   if ((!factors || !Object.keys(factors).length) && kl) {
-    const raw = computeFactors(kl);
+    const raw = computeFactors(kl, codeStr);
     if (raw) {
       const rev = getStrategy(stKey).reverseKeys || [];
       factors = {};

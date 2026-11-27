@@ -140,6 +140,8 @@ export const FILTER_FIELDS = {
   atrp: numField('波动率ATR', '%', 100, (s) => s.atrp, 'factor', [0, 100]),
   maAlign: numField('均线多头数', '/3', 1, (s) => s.maAlign, 'factor', [0, 3]),
   vr: numField('量比(K线)', '', 1, (s) => s.vr, 'factor', [0, 100]),
+  slope20: numField('20日趋势斜率', '%/日', 1, (s) => s.slope20, 'factor', [-100, 100]),
+  limitUpCount20: numField('20日涨停次数', '次', 1, (s) => s.limitUpCount20, 'factor', [0, 20]),
   leader: numField('全市场龙头度', '', 1, (s) => s.leader, 'factor', [0, 100]),
   activity: numField('市场活跃度', '', 1, (s) => s.activity, 'factor', [0, 100]),
   ztTiming: numField('早盘/尾盘异动分', '', 1, (s) => s.ztTiming, 'factor', [0, 100]),
@@ -303,6 +305,22 @@ export const STAGE_RULE_DEFAULTS = {
       { id: 'z2_timing', on: true, kind: 'field', field: 'ztTiming', op: '>=', value: 40, note: '（早盘/尾盘异动）' },
       { id: 'z2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1.2 },
       { id: 'z2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 2 },
+    ],
+  },
+  emotionRelay: {
+    stage1: [
+      { id: 'er1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 2, note: '（流动性）' },
+      { id: 'er1_turnover', on: true, kind: 'field', field: 'turnover', op: 'between', value: 2, value2: 45, note: '（情绪参与）' },
+    ],
+    stage2: [
+      { id: 'er2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1, strict: true, note: '（最近完整日K量能确认）' },
+      { id: 'er2_mom20', on: true, kind: 'field', field: 'mom20', op: '>', value: 0, note: '（中期趋势向上）' },
+      { id: 'er2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0, note: '（短线重新走强）' },
+      { id: 'er2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0, note: '（趋势斜率向上）' },
+      { id: 'er2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 2 },
+      { id: 'er2_ddMag', on: true, kind: 'field', field: 'ddMag', op: '<=', value: 20, note: '（不接深度破位）' },
+      { id: 'er2_rsi', on: true, kind: 'field', field: 'rsi', op: '<=', value: 85, note: '（避免极端过热）' },
+      { id: 'er2_limitUpCount20', on: true, kind: 'field', field: 'limitUpCount20', op: '>=', value: 1, note: '（近 20 日有情绪点火）' },
     ],
   },
 };
@@ -571,11 +589,12 @@ export function resolveFilterConfig(saved, legacy = {}) {
   for (const key of Object.keys(STAGE_RULE_DEFAULTS)) {
     const def = STAGE_RULE_DEFAULTS[key];
     const sv = savedOk && saved.strategies ? saved.strategies[key] : null;
-    const savedStage1 = sv
-      ? omitRetiredRules(sv.stage1, key === 'momentum'
-        ? ['m1_mktCap']
-        : key === 'dragon' ? ['d1_mainRank', 'd1_mktCap'] : [])
-      : null;
+    const retiredStage1 = key === 'momentum'
+      ? ['m1_mktCap']
+      : key === 'dragon'
+        ? ['d1_mainRank', 'd1_mktCap']
+        : key === 'emotionRelay' ? ['er1_volRatio'] : [];
+    const savedStage1 = sv ? omitRetiredRules(sv.stage1, retiredStage1) : null;
     cfg.strategies[key] = {
       stage1: sv ? mergeList(def.stage1, savedStage1) : cloneList(def.stage1),
       stage2: sv ? mergeList(def.stage2, sv.stage2) : cloneList(def.stage2),

@@ -199,6 +199,8 @@ async function testFilters() {
   ok(F.FILTER_FIELDS.price && F.FILTER_FIELDS.price.unit === '元', '字段表含 价格(元)');
   eq(F.FILTER_FIELDS.amount.scale, 1e-8, '成交额换算系数 1e-8（元 → 亿）');
   eq(F.FILTER_FIELDS.mom20.scale, 100, '动量换算系数 100（小数 → %）');
+  eq(F.FILTER_FIELDS.limitUpCount20.unit, '次', '20 日涨停次数字段单位为次');
+  eq(F.FILTER_FIELDS.limitUpCount20.get({ limitUpCount20: 2 }), 2, '涨停次数字段读取 K 线因子');
   eq(F.FILTER_FIELDS.name.type, 'text', '股票名称为文本字段');
   ok(F.fieldsByGroup('text').every((f) => f.type === 'text'), 'fieldsByGroup("text") 全为文本字段');
   ok(F.fieldsByGroup('factor').length >= 8, 'K线因子字段 ≥ 8 个');
@@ -314,6 +316,17 @@ async function testFilters() {
     '旧配置迁移时移除趋势市值重复项');
   ok(!migrated.strategies.dragon.stage1.some((r) => ['d1_mainRank', 'd1_mktCap'].includes(r.id)),
     '旧配置迁移时移除龙头重复项');
+  const oldRelayConfig = F.resolveFilterConfig({
+    strategies: {
+      emotionRelay: {
+        stage1: [{ id: 'er1_volRatio', kind: 'field', field: 'volRatio', op: '>=', value: 1 }],
+      },
+    },
+  }, {});
+  ok(!oldRelayConfig.strategies.emotionRelay.stage1.some((r) => r.id === 'er1_volRatio'),
+    '旧情绪接力配置迁移时移除不可靠的盘中量比门槛');
+  ok(oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_vr'),
+    '旧情绪接力配置迁移时保留完整日K量比门槛');
 
   const legacyOff = F.resolveFilterConfig(null, { excludeChiNext: false });
   ok(legacyOff.base.find((r) => r.id === 'chiNext').on === false,
@@ -328,6 +341,8 @@ async function testFilters() {
   eq(back.base.length, def.base.length, '序列化 → 解析后基础条件数量不变');
   eq(back.strategies.dragon.stage2.length, def.strategies.dragon.stage2.length,
     '序列化 → 解析后龙头战法因子条件数量不变');
+  eq(back.strategies.emotionRelay.stage2.length, def.strategies.emotionRelay.stage2.length,
+    '序列化 → 解析后情绪接力因子条件数量不变');
   ok(F.countRules(def).on > 10, 'countRules 统计已启用条件数 > 10');
   info('默认启用条件', JSON.stringify(F.countRules(def)));
 
@@ -378,7 +393,9 @@ async function testFilters() {
     .pool.some((s) => s.code === '600004'), '默认市值条件下，10 亿小市值股票被剔除');
 
   /* ---------- strategy.js：编译式过滤链 ---------- */
-  eq(Object.keys(S.STRATEGY_FILTERS).length, 5, '五个策略的默认过滤链均已编译');
+  eq(Object.keys(S.STRATEGY_FILTERS).length, 6, '六个策略的默认过滤链均已编译');
+  ok(def.strategies.emotionRelay.stage2.some((r) => r.field === 'limitUpCount20'),
+    '新策略默认因子门槛包含近 20 日涨停次数');
   ok(typeof S.strategyRules === 'function', 'strategy.js 导出 strategyRules（编辑器用）');
   const rulesBal = S.strategyRules('balanced', def);
   ok(Array.isArray(rulesBal.stage1) && rulesBal.stage1.length > 0, 'strategyRules 返回规则对象数组');
@@ -431,6 +448,13 @@ async function testFilters() {
   /* ---------- engine.js：rebuildPool 存在 ---------- */
   const E = await import(url('engine.js'));
   eq(typeof E.rebuildPool, 'function', 'engine.js 导出 rebuildPool（改条件后无需联网重算）');
+  const sameDayKline = { n: 100, dates: new Array(100).fill('2026-11-27') };
+  eq(E.strategyFactorEndIndex(sameDayKline, 'emotionRelay', '20261127', 'morning'), 98,
+    '情绪接力盘中指标使用前一根已收盘 K 线');
+  eq(E.strategyFactorEndIndex(sameDayKline, 'emotionRelay', '20261127', 'closed'), 99,
+    '情绪接力收盘后使用当天完整 K 线');
+  eq(E.strategyFactorEndIndex(sameDayKline, 'balanced', '20261127', 'morning'), 99,
+    '完整日 K 切换不影响其他策略');
 
   /* ---------- 策略/过滤条件改完必须立刻同步到计划 ---------- */
   const mkSyncRow = (code, name, price, capYi, amtYi) => ({
@@ -473,11 +497,17 @@ async function testFilters() {
   // 切换策略 → 计划按新策略生成
   const resBal = E.analyze(st1, { settings: baseSettings });
   const resLimit = E.analyze(st1, { settings: { ...baseSettings, strategy: 'limitup' } });
+  const resRelay = E.analyze(st1, { settings: { ...baseSettings, strategy: 'emotionRelay' } });
   eq(resBal.strategy, 'balanced', '默认策略为 balanced');
   eq(resLimit.strategy, 'limitup', '切换策略后 analyze 按 limitup 计算');
   eq(resLimit.strategyFilters.key, 'limitup', '专属门槛来自新策略');
   ok(resLimit.strategyName === S.STRATEGIES.limitup.name, '结果里的策略名同步为新策略',
     `${resLimit.strategyName} / ${S.STRATEGIES.limitup.name}`);
+  eq(resRelay.strategyFilters.key, 'emotionRelay', '情绪接力模式进入引擎分析链');
+  eq(resRelay.strategyName, '情绪接力交易模式', '情绪接力模式名称同步到分析结果');
+  ok(Number.isFinite(resRelay.strategyPoolCounts.emotionRelay), '新策略纳入各策略初筛规模对比');
+  eq(resRelay.candidateCount, 0, '情绪接力缺少完整 K 线信号时不使用保底放宽伪造候选');
+  eq(resRelay.relaxed, null, '情绪接力不触发通用门槛放宽');
 }
 
 
@@ -655,11 +685,37 @@ async function testIndicators() {
   ok(f !== null, 'computeFactors 返回非空');
   const keys = ['price', 'ma5', 'ma10', 'ma20', 'ma60', 'rsi', 'atr', 'atrp',
     'vol20', 'mom5', 'mom10', 'mom20', 'dd', 'vr', 'slope20', 'trend', 'maAlign',
-    'maAlignPct', 'aboveMa20', 'aboveMa60'];
+    'limitUpCount20', 'maAlignPct', 'aboveMa20', 'aboveMa60'];
   for (const k of keys) ok(f[k] !== undefined, '因子字段存在: ' + k);
   ok(f.aboveMa20 && f.aboveMa60, '单调上涨 → 站上 MA20/MA60');
   eq(f.maAlign, 3, '单调上涨 → 均线多头排列 3/3');
   near(f.maAlignPct, 1, 1e-9, 'maAlignPct = 1');
+
+  const limitClose = new Float64Array(80).fill(10);
+  limitClose[65] = 11;
+  limitClose[70] = 11.1;
+  const limitKline = {
+    close: limitClose,
+    high: limitClose.slice(),
+    low: limitClose.slice(),
+    vol: new Float64Array(80).fill(100),
+    n: 80,
+  };
+  eq(I.computeFactors(limitKline, '000530').limitUpCount20, 2,
+    '主板 K 线按 10% 涨停阈值统计近 20 日涨停次数');
+  eq(I.computeFactors(limitKline, '300001').limitUpCount20, 0,
+    '创业板 10% 日涨幅不按 20% 涨停统计');
+  const growthClose = limitClose.slice();
+  growthClose[70] = 12.1;
+  eq(I.computeFactors({ ...limitKline, close: growthClose }, '300001').limitUpCount20, 1,
+    '创业板 K 线按 20% 涨停阈值识别约 21% 涨幅');
+  const partialVol = new Float64Array(80).fill(100);
+  partialVol[79] = 10;
+  const partialKline = { ...limitKline, vol: partialVol };
+  near(I.computeFactors(partialKline, '000530', 78).vr, 1, 1e-9,
+    '指定最后完整交易日时不混入未收盘日的部分成交量');
+  ok(I.computeFactors(partialKline, '000530', 79).vr < 0.2,
+    '默认末根 K 线会反映该日部分成交量');
 
   // 数据不足
   eq(I.computeFactors({ close: new Float64Array(10), high: new Float64Array(10), low: new Float64Array(10), vol: new Float64Array(10), n: 10 }), null, 'K 线不足 70 根 → null');
@@ -792,6 +848,7 @@ async function testStrategy() {
   ok(keys.includes('balanced'), '含均衡多因子策略');
   ok(keys.includes('momentum'), '含趋势动量策略');
   ok(keys.includes('reversal'), '含超跌反弹策略');
+  ok(keys.includes('emotionRelay'), '含情绪接力交易模式');
   for (const k of keys) {
     const st = S.getStrategy(k);
     const wsum = Object.values(st.weights).reduce((a, b) => a + b, 0);
@@ -817,6 +874,9 @@ async function testStrategy() {
   ok(S.strategyWeightText('balanced').includes('20日动量20%'), '均衡策略说明含 20日动量20%');
   ok(S.strategyWeightText('reversal').includes('距高回撤(反向)25%'), '反转策略的回撤因子标注(反向)');
   ok(S.strategyWeightText('limitup').includes('早盘/尾盘异动25%'), '涨停板战法说明含早盘/尾盘异动 25%');
+  ok(S.strategyWeightText('emotionRelay').includes('20日涨停次数15%')
+    && S.strategyWeightText('emotionRelay').includes('RSI(反向)8%'),
+    '情绪接力模式说明包含历史涨停情绪权重');
   eq(S.strategyWeightText('不存在的策略'), S.strategyWeightText('balanced'), '未知策略的说明回退到 balanced');
 
   /* ---- 打分必须用传入的策略权重，并标记 strategyKey ---- */
@@ -828,6 +888,7 @@ async function testStrategy() {
       rsi: 40 + i * 3, atrp: 0.02 + i * 0.004, vr: 1 + i * 0.1,
       mainScore: 60 + i, activity: 40 + i * 2, attention: 30 + i * 3,
       ztSeal: 20 + i, ztTiming: 10 + i * 5, ztStreak: i,
+      slope20: i * 0.1, maAlign: i % 4, limitUpCount20: i % 4,
     });
   }
   for (const k of keys) {
@@ -844,6 +905,38 @@ async function testStrategy() {
 
   /* ---- 涨停板战法：早盘 / 尾盘异动打分 ---- */
   ok(keys.includes('limitup'), '含涨停板战法策略');
+  const relayWeights = S.getStrategy('emotionRelay').weights;
+  near(Object.values(relayWeights).reduce((sum, w) => sum + w, 0), 1, 1e-6,
+    '情绪接力模式权重合计 = 1');
+  eq(relayWeights.limitUpCount20, 0.15, '情绪接力模式纳入近 20 日涨停次数');
+  eq(relayWeights.vr, 0.10, '情绪接力模式纳入历史量能确认');
+  eq(relayWeights.rsi, 0.08, '情绪接力模式纳入 RSI 过热反向惩罚');
+  ok(S.getStrategy('emotionRelay').reverseKeys.includes('rsi'),
+    '情绪接力高 RSI 在横截面评分中扣分');
+  const sameRows = [
+    { code: 'LOW', mom20: 0.2, mom5: 0.1, trend: 0.2, slope20: 0.1, dd: -0.02,
+      maAlign: 3, limitUpCount20: 0, activity: 50, attention: 50, vr: 1.2, atrp: 0.03 },
+    { code: 'HIGH', mom20: 0.2, mom5: 0.1, trend: 0.2, slope20: 0.1, dd: -0.02,
+      maAlign: 3, limitUpCount20: 2, activity: 50, attention: 50, vr: 1.2, atrp: 0.03 },
+  ];
+  const relayScored = S.scoreCandidates(sameRows, 'emotionRelay');
+  eq(relayScored[0].code, 'HIGH', '其他因子相同时，较强的历史涨停情绪分更高');
+  ok(relayScored.every((row) => typeof row.factors.limitUpCount20 === 'number'
+    && typeof row.factors.slope20 === 'number'), '情绪接力打分仅依赖可滚动回测的 K 线因子');
+  const heatScored = S.scoreCandidates([
+    { code: 'COOL', mom20: 0.2, mom5: 0.1, trend: 0.2, slope20: 0.1,
+      dd: -0.02, maAlign: 3, limitUpCount20: 2, vr: 1.2, atrp: 0.03, rsi: 60 },
+    { code: 'HOT', mom20: 0.2, mom5: 0.1, trend: 0.2, slope20: 0.1,
+      dd: -0.02, maAlign: 3, limitUpCount20: 2, vr: 1.2, atrp: 0.03, rsi: 84 },
+  ], 'emotionRelay');
+  eq(heatScored[0].code, 'COOL', '趋势与情绪相同时，较低 RSI 的候选优先');
+  const relayReason = S.buildReason({
+    strategyKey: 'emotionRelay', mainNames: ['CPO概念'], mainRank: 1,
+    limitUpCount20: 3, slope20: 1.2, rsi: 83, vr: 1.4, atrp: 0.07,
+  });
+  ok(relayReason.includes('完整日K量比') && relayReason.includes('避免追高')
+    && relayReason.includes('控制仓位'), '情绪接力入选理由展示量能与过热风险');
+
   for (const k of ['ztTiming', 'ztSeal', 'ztHeat']) {
     ok(typeof S.FACTOR_LABELS[k] === 'string', '涨停板战法因子有中文名: ' + k);
   }
@@ -1060,6 +1153,14 @@ async function testStrategy() {
     '龙头战法：不再额外限制主线排名');
   ok(!s1out.includes('D5'), '龙头战法：成交额不足 2 亿剔除');
 
+  const relayStage1 = S.applyStage1([
+    { code: 'E1', amount: 3e8, turnover: 20, volRatio: 1.3 },
+    { code: 'E2', amount: 1e8, turnover: 20, volRatio: 1.3 },
+    { code: 'E3', amount: 3e8, turnover: 46, volRatio: 1.3 },
+    { code: 'E4', amount: 3e8, turnover: 20, volRatio: 0.8 },
+  ], 'emotionRelay').map((r) => r.code);
+  eq(relayStage1.join(','), 'E1,E4', '情绪接力快照初筛不依赖可能缺失的盘中量比');
+
   /* ---------- stage2：因子门槛 ---------- */
   const s2in = [
     { code: 'M1', maAlign: 3, mom20: 0.1, dd: -0.05, rsi: 60 },
@@ -1070,6 +1171,19 @@ async function testStrategy() {
   ];
   const s2out = S.applyStage2(s2in, 'momentum').map((r) => r.code);
   eq(s2out.join(','), 'M1', '趋势动量 stage2 只留全条件满足的');
+  const relayStage2 = S.applyStage2([
+    { code: 'R1', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
+      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 1.2 },
+    { code: 'R2', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
+      dd: -0.05, rsi: 70, limitUpCount20: 0, vr: 1.2 },
+    { code: 'R3', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: -0.1,
+      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 1.2 },
+    { code: 'R4', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
+      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 0.8 },
+    { code: 'R5', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
+      dd: -0.05, rsi: 70, limitUpCount20: 2 },
+  ], 'emotionRelay').map((r) => r.code);
+  eq(relayStage2.join(','), 'R1', '情绪接力因子门槛要求量能、趋势共振、情绪点火与受控回撤');
 
   /* ---------- 保底放宽：绝不给空结果 ---------- */
   const FS = (await import(url('universe.js'))).FilterStats;
@@ -1360,6 +1474,11 @@ async function testBacktest() {
   ok(typeof r.recent[0].ret === 'number', '交易记录含收益率');
   info('回测结果', `交易 ${r.tradeCount} 笔，胜率 ${(r.winRate * 100).toFixed(1)}%，总收益 ${(r.totalReturn * 100).toFixed(2)}%，最大回撤 ${(r.maxDD * 100).toFixed(2)}%`);
   info('回测区间', r.dateRange.join(' → '));
+  const relayBacktest = B.runBacktest({
+    klines, stocks, days: 30, holdDays: 3, topN: 5, strategy: 'emotionRelay',
+  });
+  ok(!!relayBacktest.error,
+    '情绪接力回测不把缺少涨停/量能确认的历史样本当成有效信号');
 
   // 空数据
   ok(B.runBacktest({}).error, '空数据 → 返回 error');

@@ -63,6 +63,17 @@ export function marketPhase(now = new Date()) {
   return 'closed';
 }
 
+/** 情绪接力盘中只用最近已收盘 K 线计算趋势与量能，避免把半日成交量当全天量。 */
+export function strategyFactorEndIndex(kl, strategy, dateStr, phase) {
+  const last = kl && Number.isInteger(kl.n) ? kl.n - 1 : -1;
+  if (last < 0 || strategy !== 'emotionRelay' || phase === 'closed' || phase === 'weekend') {
+    return last;
+  }
+  const candleDate = String(kl.dates && kl.dates[last] || '').replace(/-/g, '');
+  const sessionDate = String(dateStr || '').replace(/-/g, '');
+  return candleDate && candleDate === sessionDate ? last - 1 : last;
+}
+
 /** 指数日 K 是否已确认当前日期为交易日。 */
 export function isTradingDate(indexKl, now = new Date()) {
   const dates = indexKl && indexKl.dates;
@@ -135,7 +146,7 @@ export async function loadAll(opt = {}) {
     text: `主线 ${ml.top.length} 个，过门槛 ${qualified.length} 只`,
   });
 
-  // 6. 拉 K 线：五个策略各自的 stage1 候选按配额取样，保证每个策略都有 K 线可用
+  // 6. 拉 K 线：各策略的 stage1 候选按配额取样，保证每个策略都有 K 线可用
   const quota = Math.ceil(KLINE_CAP / STRATEGY_KEYS.length);
   const wantCodes = new Set();
   const want = [];
@@ -382,7 +393,7 @@ export function analyze(state, opt = {}) {
   poolStats.section(`${strategyName} · 专属门槛`);
   const stage1Rows = applyStage1(qualified, strategy, poolStats, filterConfig, filterCtx);
 
-  // 3.5 五个策略的初筛候选规模对比（同一 qualified 集合，仅 stage1，不带统计）
+  // 3.5 各策略的初筛候选规模对比（同一 qualified 集合，仅 stage1，不带统计）
   const strategyPoolCounts = {};
   for (const k of STRATEGY_KEYS) {
     strategyPoolCounts[k] = applyStage1(qualified, k, null, filterConfig, filterCtx).length;
@@ -390,10 +401,12 @@ export function analyze(state, opt = {}) {
 
   // 4. 因子
   const withFactors = [];
+  const phase = marketPhase();
   for (const s of stage1Rows) {
     const kl = state.klines.get(s.code);
     if (!kl) continue;
-    const f = computeFactors(kl);
+    const endIndex = strategyFactorEndIndex(kl, strategy, state.dateStr, phase);
+    const f = computeFactors(kl, s.code, endIndex);
     if (!f) continue;
     withFactors.push({
       ...s,
@@ -412,7 +425,9 @@ export function analyze(state, opt = {}) {
 
   // 5. stage2（K 线因子门槛）+ 保底放宽
   const stage2Rows = applyStage2(withLeader, strategy, poolStats, filterConfig, filterCtx);
-  const filtered = relaxStage2(stage2Rows, withLeader, qualified, poolStats);
+  const filtered = strategy === 'emotionRelay'
+    ? { rows: stage2Rows, relaxed: null }
+    : relaxStage2(stage2Rows, withLeader, qualified, poolStats);
   const finalRows = filtered.rows;
 
   // 6. 打分（在「过完策略专属门槛」的最终候选上做横截面标准化）

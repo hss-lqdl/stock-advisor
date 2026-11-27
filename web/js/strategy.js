@@ -1,10 +1,10 @@
 /* ============================================================
-   strategy.js — 五策略定义 + 策略专属股票池过滤 + 打分 + 组合约束
+   strategy.js — 六策略定义 + 策略专属股票池过滤 + 打分 + 组合约束
    ------------------------------------------------------------
    设计要点：
    1. 每个策略有自己的「股票池过滤链」（STRATEGY_FILTERS），
       分 stage1（只用快照字段）/ stage2（需要 K 线因子）两段，
-      从 universe.js 的基础池末端续接，因此五个策略的候选池互不相同。
+      从 universe.js 的基础池末端续接，因此各策略的候选池互不相同。
    2. 过滤链带保底：若筛完不足 minKeep 只，逐级放宽，绝不给空结果。
    3. dragon（龙头战法）额外用全市场关注度、活跃度因子。
    ============================================================ */
@@ -101,6 +101,24 @@ export const STRATEGIES = {
       atrp: 0.05,
     },
   },
+  emotionRelay: {
+    key: 'emotionRelay',
+    name: '情绪接力交易模式',
+    desc: '捕捉主线点火后的趋势接力；以完整日K确认量能，并用反向 RSI 与 ATR 降低追高和高波动风险',
+    reverseKeys: ['rsi', 'atrp'],
+    weights: {
+      mom20: 0.12,
+      mom5: 0.10,
+      trend: 0.14,
+      slope20: 0.10,
+      dd: 0.08,
+      maAlign: 0.08,
+      limitUpCount20: 0.15,
+      vr: 0.10,
+      atrp: 0.05,
+      rsi: 0.08,
+    },
+  },
 };
 
 export function getStrategy(key) {
@@ -129,6 +147,8 @@ export const FACTOR_LABELS = {
   ztTiming: '早盘/尾盘异动',
   ztStreak: '连板高度',
   ztHeat: '涨停热度',
+  slope20: '20日趋势斜率',
+  limitUpCount20: '20日涨停次数',
 };
 
 /** 带策略语境的因子名：该策略下反向的因子补上「(反向)」 */
@@ -201,6 +221,7 @@ export const STRATEGY_FILTERS = {
   reversal: compileDefaults('reversal'),
   dragon: compileDefaults('dragon'),
   limitup: compileDefaults('limitup'),
+  emotionRelay: compileDefaults('emotionRelay'),
 };
 
 /**
@@ -520,6 +541,12 @@ export function buildReason(stock) {
   if (isFinite(stock.activity) && stock.activity >= 75) {
     parts.push(`市场活跃度 <b>${stock.activity.toFixed(0)}</b>`);
   }
+  if (stock.strategyKey === 'emotionRelay' && isFinite(stock.limitUpCount20)) {
+    parts.push(`近 20 日涨停 <b>${stock.limitUpCount20} 次</b>`);
+  }
+  if (stock.strategyKey === 'emotionRelay' && isFinite(stock.slope20)) {
+    parts.push(`20日趋势斜率 <b>${stock.slope20.toFixed(2)}%/日</b>`);
+  }
   if (stock.sealed) {
     const st = stock.ztStreak > 1 ? `${stock.ztStreak} 连板` : '首板';
     parts.push(`已封板（<b>${st}</b>），可排板买入`);
@@ -537,10 +564,19 @@ export function buildReason(stock) {
   }
   if (isFinite(stock.rsi)) {
     const tag = stock.rsi > 75 ? '偏高' : stock.rsi < 40 ? '偏低' : '健康';
-    parts.push(`RSI ${stock.rsi.toFixed(0)}（${tag}）`);
+    if (stock.strategyKey === 'emotionRelay' && stock.rsi >= 80) {
+      parts.push(`<span class="risk-note">RSI ${stock.rsi.toFixed(0)} 偏热，避免追高</span>`);
+    } else {
+      parts.push(`RSI ${stock.rsi.toFixed(0)}（${tag}）`);
+    }
   }
-  if (isFinite(stock.vr) && stock.vr > 1.2) {
+  if (stock.strategyKey === 'emotionRelay' && isFinite(stock.vr)) {
+    parts.push(`完整日K量比 <b>${stock.vr.toFixed(2)}</b>`);
+  } else if (isFinite(stock.vr) && stock.vr > 1.2) {
     parts.push(`量比 <b>${stock.vr.toFixed(2)}</b> 放量`);
+  }
+  if (stock.strategyKey === 'emotionRelay' && isFinite(stock.atrp) && stock.atrp >= 0.06) {
+    parts.push(`<span class="risk-note">波动偏高，注意控制仓位</span>`);
   }
   if (isFinite(stock.dd) && stock.dd > -0.03) {
     parts.push('接近 <b>60日新高</b>');
