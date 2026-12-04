@@ -229,15 +229,39 @@ function renderPlanSummary(result) {
 function renderMainlineBrief(result) {
   const top = (result.ml && result.ml.top) || [];
   if (!top.length) return null;
+  const stocksByBoard = new Map(
+    (result.mainlineStocks || []).map((item) => [item.name, item.stocks || []]),
+  );
 
   const card = el('div', { class: 'card today-mainline' });
   card.append(el('div', { class: 'card-hd' }, [
     el('div', { class: 'card-title', text: '近一周主线（Top 6）' }),
-    el('div', { class: 'card-sub', text: '按 5 日强度' }),
+    el('div', { class: 'card-sub', text: '按 5 日强度 · 成交额前 5 股' }),
   ]));
 
   const list = el('div');
   top.slice(0, 6).forEach((b, i) => {
+    const stocks = stocksByBoard.get(b.name) || [];
+    const stockItems = stocks.length
+      ? stocks.map((stock) => el('button', {
+        class: 'today-mainline-stock',
+        type: 'button',
+        title: `${stock.name}（${stock.code}）`,
+        'aria-label': `查看${stock.name}（${stock.code}），今日涨幅${fmtPctRaw(stock.chgPct)}`,
+        onclick: () => document.dispatchEvent(new CustomEvent('open-stock', {
+          detail: { code: stock.code },
+        })),
+      }, [
+        el('span', { class: 'today-mainline-stock-name', text: stock.name }),
+        el('span', {
+          class: 'today-mainline-stock-change ' + (stock.chgPct > 0 ? 'up' : stock.chgPct < 0 ? 'down' : 'flat'),
+          text: fmtPctRaw(stock.chgPct),
+        }),
+      ]))
+      : [el('span', {
+        class: 'today-mainline-stock-empty',
+        text: '暂无成分股快照，刷新数据后显示',
+      })];
     list.append(el('div', { class: 'ml-row hot' }, [
       el('div', { class: 'ml-rank', text: String(i + 1) }),
       el('div', { class: 'ml-body' }, [
@@ -246,6 +270,7 @@ function renderMainlineBrief(result) {
           el('span', { text: `今日 ${fmtPctRaw(b.f3)}` }),
           el('span', { text: `5日 ${fmtPctRaw(b.f109)}` }),
         ]),
+        el('div', { class: 'today-mainline-stocks' }, stockItems),
       ]),
       el('div', { class: 'ml-score', text: b.score.toFixed(1) }),
     ]));
@@ -288,7 +313,7 @@ export function renderToday(root, ctx) {
   if (ctx.error) {
     root.append(el('div', {
       class: 'err-box today-error',
-      text: `${ctx.error}。当前仍显示上次数据，请确认数据时间后再使用。`,
+      text: `${ctx.error} 当前仍显示上次数据，请确认数据时间后再使用。`,
     }));
   }
 
@@ -299,8 +324,85 @@ export function renderToday(root, ctx) {
   const ml = renderMainlineBrief(r);
   if (ml) root.append(ml);
 
-  // 数据时间
-  root.append(el('div', { class: 'center dim tiny today-updated', style: { padding: '8px 0 4px' } }, [
-    `数据更新于 ${new Date(r.refreshedAt || r.loadedAt).toLocaleTimeString('zh-CN')} · 数据来源：东方财富`,
-  ]));
+  const dataStatus = el('div', {
+    class: 'today-data-status',
+  }, [
+    el('div', { class: 'center dim tiny today-updated' }),
+    el('div', {
+      class: 'today-data-notice',
+      role: 'status',
+      'aria-live': 'polite',
+      hidden: 'hidden',
+    }),
+  ]);
+  root.append(dataStatus);
+  updateTodayDataStatus(root, r, ctx.phase || 'closed');
+}
+
+const STALE_AFTER_MS = 5 * 60 * 1000;
+const PHASE_LABELS = {
+  pre: '盘前',
+  auction: '集合竞价时段',
+  lunch: '午间休市',
+  closed: '已收盘',
+  weekend: '周末休市',
+  unconfirmed: '交易状态未确认',
+};
+
+/** 把行情时间与当前交易时段转成可展示状态。 */
+export function getTodayDataStatus(result, phase, now = Date.now()) {
+  const rawTimestamp = result && (result.refreshedAt || result.loadedAt);
+  const timestamp = typeof rawTimestamp === 'number' ? rawTimestamp : Date.parse(rawTimestamp);
+  const hasTimestamp = Number.isFinite(timestamp) && timestamp > 0;
+  const ageMs = hasTimestamp ? Math.max(0, now - timestamp) : Infinity;
+  const isTrading = ['morning', 'afternoon', 'tail'].includes(phase);
+  const stale = isTrading && ageMs > STALE_AFTER_MS;
+  const time = hasTimestamp
+    ? new Date(timestamp).toLocaleTimeString('zh-CN')
+    : '时间未知';
+  let notice = '';
+  let noticeType = '';
+
+  if (!hasTimestamp) {
+    notice = '无法确认行情更新时间，请刷新数据后再参考计划。';
+    noticeType = 'warning';
+  } else if (stale) {
+    notice = `行情已超过 5 分钟未更新（最后更新 ${time}），请刷新确认后再参考计划。`;
+    noticeType = 'warning';
+  } else if (phase === 'unconfirmed') {
+    notice = '未能确认今日是否为交易日，行情可能不会持续更新；计划使用前请核对更新时间。';
+    noticeType = 'info';
+  } else if (!isTrading) {
+    const phaseLabel = PHASE_LABELS[phase] || '非交易时段';
+    notice = `当前为${phaseLabel}，行情不会持续更新；计划基于最近获取的数据，请核对更新时间。`;
+    noticeType = 'info';
+  }
+
+  return {
+    updatedText: `数据更新于 ${time} · 数据来源：东方财富`,
+    notice,
+    noticeType,
+    stale,
+    ageMs,
+  };
+}
+
+/** 每秒更新状态，不重绘今日页面或打断用户交互。 */
+export function updateTodayDataStatus(root, result, phase, now = Date.now()) {
+  const status = root && root.querySelector('.today-data-status');
+  if (!status || !result) return;
+  const state = getTodayDataStatus(result, phase, now);
+  const updated = status.querySelector('.today-updated');
+  const notice = status.querySelector('.today-data-notice');
+  if (updated && updated.textContent !== state.updatedText) {
+    updated.textContent = state.updatedText;
+  }
+  if (notice) {
+    if (notice.textContent !== state.notice) notice.textContent = state.notice;
+    if (notice.hidden !== !state.notice) notice.hidden = !state.notice;
+    const noticeClass = 'today-data-notice'
+      + (state.noticeType ? ` is-${state.noticeType}` : '');
+    if (notice.className !== noticeClass) notice.className = noticeClass;
+  }
+  status.classList.toggle('is-stale', state.stale || state.noticeType === 'warning');
 }

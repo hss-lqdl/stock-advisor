@@ -348,12 +348,16 @@ export function computeLimitUp(rows, marketRows = rows, ztPool = null) {
   const withAct = computeLeader(rows, marketRows);
   return withAct.map((r) => {
     const p = zt.get(r.code);
+    const rawBreaks = p && p.zbc;
+    const ztBreaks = rawBreaks === null || rawBreaks === undefined || rawBreaks === ''
+      ? NaN
+      : Number(rawBreaks);
     const s = {
       ...r,
       sealed: !!p || !!r.sealed,
       ztFirst: p ? p.fbt : r.ztFirst,
       ztLast: p ? p.lbt : r.ztLast,
-      ztBreaks: p ? Number(p.zbc) || 0 : 0,
+      ztBreaks: isNum(ztBreaks) ? ztBreaks : NaN,
       ztStreak: p ? Number(p.lbc) || 1 : 0,
     };
     // 封单额 / 流通市值（‰），无封单数据时按是否封板给中性分

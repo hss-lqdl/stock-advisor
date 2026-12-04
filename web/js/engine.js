@@ -9,7 +9,9 @@ import {
 import {
   buildUniverse, normalizeStock, poolToMap, limitPrices, cloneStats,
 } from './universe.js';
-import { analyzeMainline, annotatePool, mainlineTrend } from './mainline.js';
+import {
+  analyzeMainline, annotatePool, mainlineTrend, topBoardConstituents,
+} from './mainline.js';
 import { resolveFilterConfig, serializeConfig, setRule } from './filters.js';
 import { analyzeMarket, levelByScore } from './market.js';
 import { computeFactors } from './indicators.js';
@@ -75,10 +77,12 @@ export function strategyFactorEndIndex(kl, strategy, dateStr, phase) {
 }
 
 /** 指数日 K 是否已确认当前日期为交易日。 */
-export function isTradingDate(indexKl, now = new Date()) {
+export function isTradingDate(indexKl, now = new Date(), cachedDate = '') {
+  const today = ymd(now);
   const dates = indexKl && indexKl.dates;
-  if (!Array.isArray(dates) || !dates.length) return false;
-  return String(dates[dates.length - 1]).replace(/-/g, '') === ymd(now);
+  if (Array.isArray(dates) && dates.length
+    && String(dates[dates.length - 1]).replace(/-/g, '') === today) return true;
+  return String(cachedDate || '').replace(/-/g, '') === today;
 }
 
 /** 距离尾盘窗口开始的毫秒数（负数表示已进入/已过） */
@@ -141,6 +145,7 @@ export async function loadAll(opt = {}) {
   // 5. 主线（门槛可配置：TopN / 退潮剔除 / 是否启用）
   const ml = analyzeMainline(boards, filterConfig.mainline);
   const { qualified, stats: mlStats } = annotatePool(pool, ml);
+  const mainlineStocks = topBoardConstituents(rows.map(normalizeStock), ml);
   onProgress({
     phase: 'mainline', pct: 70,
     text: `主线 ${ml.top.length} 个，过门槛 ${qualified.length} 只`,
@@ -230,6 +235,7 @@ export async function loadAll(opt = {}) {
     filterConfig,
     boards,
     ml,
+    mainlineStocks,
     mlStats,
     indexKl,
     ztPool,
@@ -241,7 +247,7 @@ export async function loadAll(opt = {}) {
   };
 
   // 异步保存，不阻塞
-  snapshotSaveAll(rows).catch(() => {});
+  snapshotSaveAll(rows).catch((error) => console.warn('无法保存全市场快照缓存', error));
   boardsSaveAll(boards).catch(() => {});
   boardDailySave(dateStr, ml.top.map((b) => ({
     name: b.name, score: b.score, f3: b.f3, f109: b.f109,

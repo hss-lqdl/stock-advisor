@@ -201,6 +201,8 @@ async function testFilters() {
   eq(F.FILTER_FIELDS.mom20.scale, 100, '动量换算系数 100（小数 → %）');
   eq(F.FILTER_FIELDS.limitUpCount20.unit, '次', '20 日涨停次数字段单位为次');
   eq(F.FILTER_FIELDS.limitUpCount20.get({ limitUpCount20: 2 }), 2, '涨停次数字段读取 K 线因子');
+  eq(F.FILTER_FIELDS.limitUpAge20.get({ limitUpAge20: 4 }), 4, '最近涨停距今天数读取 K 线因子');
+  eq(F.FILTER_FIELDS.ztBreaks.get({ ztBreaks: 1 }), 1, '炸板次数读取涨停池数据');
   eq(F.FILTER_FIELDS.name.type, 'text', '股票名称为文本字段');
   ok(F.fieldsByGroup('text').every((f) => f.type === 'text'), 'fieldsByGroup("text") 全为文本字段');
   ok(F.fieldsByGroup('factor').length >= 8, 'K线因子字段 ≥ 8 个');
@@ -316,17 +318,101 @@ async function testFilters() {
     '旧配置迁移时移除趋势市值重复项');
   ok(!migrated.strategies.dragon.stage1.some((r) => ['d1_mainRank', 'd1_mktCap'].includes(r.id)),
     '旧配置迁移时移除龙头重复项');
+  const retiredRules = {
+    balanced: { stage1: ['b1_mktCap'], stage2: ['b2_maAlign'] },
+    momentum: {
+      stage1: ['m1_mktCap', 'm1_volRatio', 'm1_chgPct'],
+      stage2: ['m2_maAlign', 'm2_ddMag', 'm2_rsi'],
+    },
+    reversal: { stage1: ['r1_volRatio'], stage2: ['r2_mom20', 'r2_rsi'] },
+    dragon: {
+      stage1: ['d1_mainRank', 'd1_mktCap'],
+      stage2: ['d2_maAlign', 'd2_mom20', 'd2_vr', 'd2_ddMag'],
+    },
+    limitup: {
+      stage1: ['z1_volRatio', 'z1_mktCap'],
+      stage2: ['z2_activity', 'z2_vr', 'z2_maAlign'],
+    },
+    emotionRelay: {
+      stage1: ['er1_volRatio'],
+      stage2: ['er2_maAlign', 'er2_limitUpCount20'],
+    },
+  };
+  const oldStrategyRules = { strategies: {} };
+  for (const [key, groups] of Object.entries(retiredRules)) {
+    oldStrategyRules.strategies[key] = {};
+    for (const [stage, ids] of Object.entries(groups)) {
+      oldStrategyRules.strategies[key][stage] = ids.map((id) => ({
+        id, kind: 'field', field: 'amount', op: '>=', value: 1,
+      }));
+    }
+  }
+  oldStrategyRules.strategies.balanced.stage1.push(
+    { id: 'my_custom_filter', kind: 'field', field: 'pe', op: '<=', value: 30, custom: true },
+  );
+  const migratedStrategyRules = F.resolveFilterConfig(oldStrategyRules, {});
+  for (const [key, groups] of Object.entries(retiredRules)) {
+    for (const [stage, ids] of Object.entries(groups)) {
+      ok(ids.every((id) => !migratedStrategyRules.strategies[key][stage].some((r) => r.id === id)),
+        `${key} 旧版冗余${stage}门槛迁移时移除`);
+    }
+  }
+  ok(migratedStrategyRules.strategies.balanced.stage1.some((r) => r.id === 'my_custom_filter'),
+    '移除旧版默认门槛时保留用户自定义条件');
+  for (const [key, groups] of Object.entries(retiredRules)) {
+    for (const [stage, ids] of Object.entries(groups)) {
+      ok(ids.every((id) => !def.strategies[key][stage].some((r) => r.id === id)),
+        `${key} 默认规则精简 ${stage} 门槛`);
+    }
+  }
   const oldRelayConfig = F.resolveFilterConfig({
     strategies: {
       emotionRelay: {
-        stage1: [{ id: 'er1_volRatio', kind: 'field', field: 'volRatio', op: '>=', value: 1 }],
+        stage1: [
+          { id: 'er1_volRatio', kind: 'field', field: 'volRatio', op: '>=', value: 1 },
+          { id: 'er1_turnover', kind: 'field', field: 'turnover', op: 'between', value: 2, value2: 40 },
+        ],
+        stage2: [
+          { id: 'er2_mom20', kind: 'field', field: 'mom20', op: '>', value: 5 },
+          { id: 'er2_rsi', kind: 'field', field: 'rsi', op: '<=', value: 85 },
+          { id: 'er2_mom5', kind: 'field', field: 'mom5', op: '>', value: 0 },
+          { id: 'er2_slope20', kind: 'field', field: 'slope20', op: '>', value: 0 },
+          { id: 'er2_maAlign', kind: 'field', field: 'maAlign', op: '>=', value: 2 },
+          { id: 'er2_limitUpCount20', kind: 'field', field: 'limitUpCount20', op: '>=', value: 4 },
+        ],
       },
     },
   }, {});
   ok(!oldRelayConfig.strategies.emotionRelay.stage1.some((r) => r.id === 'er1_volRatio'),
     '旧情绪接力配置迁移时移除不可靠的盘中量比门槛');
+  eq(oldRelayConfig.strategies.emotionRelay.stage1.find((r) => r.id === 'er1_turnover').value2, 50,
+    '旧情绪接力配置中的 40% 换手上限迁移至 50%');
+  ok(oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_mom5')
+    && oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_slope20')
+    && !oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_maAlign'),
+  '旧情绪接力配置启用短期转强与斜率门槛，移除均线重复门槛');
   ok(oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_vr'),
     '旧情绪接力配置迁移时保留完整日K量比门槛');
+  ok(!oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_limitUpCount20')
+    && oldRelayConfig.strategies.emotionRelay.stage2.some((r) => r.id === 'er2_limitUpAge20'),
+  '旧情绪接力配置把20日涨停计数门槛迁移为5日近期性门槛');
+  const relayMom20 = oldRelayConfig.strategies.emotionRelay.stage2.find((r) => r.id === 'er2_mom20');
+  eq(relayMom20.value, 0, '旧情绪接力配置中过严的20日动量阈值恢复为默认值');
+  eq(relayMom20.op, '>', '迁移后保留20日动量正向门槛');
+  eq(oldRelayConfig.strategies.emotionRelay.stage2.find((r) => r.id === 'er2_rsi').value, 90,
+    '旧情绪接力配置中的默认 RSI 上限迁移至 90');
+  const customRelayConfig = F.resolveFilterConfig({
+    strategies: {
+      emotionRelay: {
+        stage1: [{ id: 'er1_turnover', kind: 'field', field: 'turnover', op: 'between', value: 2, value2: 30 }],
+        stage2: [{ id: 'er2_rsi', kind: 'field', field: 'rsi', op: '<=', value: 99 }],
+      },
+    },
+  }, {});
+  eq(customRelayConfig.strategies.emotionRelay.stage1.find((r) => r.id === 'er1_turnover').value2, 30,
+    '情绪接力保留更严格的自定义换手上限');
+  eq(customRelayConfig.strategies.emotionRelay.stage2.find((r) => r.id === 'er2_rsi').value, 99,
+    '情绪接力保留用户自定义 RSI 上限');
 
   const legacyOff = F.resolveFilterConfig(null, { excludeChiNext: false });
   ok(legacyOff.base.find((r) => r.id === 'chiNext').on === false,
@@ -394,8 +480,10 @@ async function testFilters() {
 
   /* ---------- strategy.js：编译式过滤链 ---------- */
   eq(Object.keys(S.STRATEGY_FILTERS).length, 6, '六个策略的默认过滤链均已编译');
-  ok(def.strategies.emotionRelay.stage2.some((r) => r.field === 'limitUpCount20'),
-    '新策略默认因子门槛包含近 20 日涨停次数');
+  ok(def.strategies.emotionRelay.stage2.some((r) => r.field === 'limitUpAge20'),
+    '情绪接力默认因子门槛包含涨停近期性');
+  ok(!def.strategies.emotionRelay.stage2.some((r) => r.field === 'limitUpCount20'),
+    '情绪接力不再把20日计数和近期性重复设为硬门槛');
   ok(typeof S.strategyRules === 'function', 'strategy.js 导出 strategyRules（编辑器用）');
   const rulesBal = S.strategyRules('balanced', def);
   ok(Array.isArray(rulesBal.stage1) && rulesBal.stage1.length > 0, 'strategyRules 返回规则对象数组');
@@ -626,6 +714,31 @@ async function testMainline() {
   eq(stats.matched, 2, 'stats.matched = 2（两只匹配到板块）');
   eq(stats.passed, 1, 'stats.passed = 1');
   ok(Array.isArray(qualified[0].mainNames), 'qualified 项带 mainNames');
+
+  const boardRows = Array.from({ length: 8 }, (_, i) => ({
+    f14: '主线' + i, f109: 10 - i, f3: 1, f104: 20, f105: 10, f62: 0,
+  }));
+  const boardMl = M.analyzeMainline(boardRows);
+  const boardStocks = boardRows.slice(0, 6).flatMap((board, boardIndex) =>
+    Array.from({ length: 6 }, (_, stockIndex) => ({
+      code: String(600000 + boardIndex * 10 + stockIndex),
+      name: `股票${boardIndex}-${stockIndex}`,
+      concepts: stockIndex === 5 ? '' : board.f14,
+      industry: stockIndex === 5 ? board.f14 + 'Ⅱ' : '',
+      amount: (stockIndex + 1) * 100,
+      chgPct: stockIndex,
+    })),
+  );
+  const constituents = M.topBoardConstituents(boardStocks, boardMl);
+  eq(constituents.length, 6, '主线成分股只返回 Top6 板块');
+  ok(constituents.every((board) => board.stocks.length === 5), '每个板块最多展示 5 只成分股');
+  eq(constituents[0].stocks[0].code, '600005', '板块成分股按成交额降序排列');
+  ok(constituents[0].stocks.some((stock) => stock.code === '600005'), '行业罗马数字后缀可匹配板块');
+  const romanBoard = M.topBoardConstituents(
+    [{ code: '600099', name: '白酒股', industry: '白酒Ⅲ', amount: 100 }],
+    { top: [{ name: '白酒Ⅲ' }] },
+  );
+  eq(romanBoard[0].stocks[0].code, '600099', '板块自身带罗马数字时仍匹配原始行业名');
 }
 
 /* ============================================================
@@ -685,8 +798,9 @@ async function testIndicators() {
   ok(f !== null, 'computeFactors 返回非空');
   const keys = ['price', 'ma5', 'ma10', 'ma20', 'ma60', 'rsi', 'atr', 'atrp',
     'vol20', 'mom5', 'mom10', 'mom20', 'dd', 'vr', 'slope20', 'trend', 'maAlign',
-    'limitUpCount20', 'maAlignPct', 'aboveMa20', 'aboveMa60'];
+    'limitUpCount20', 'limitUpAge20', 'maAlignPct', 'aboveMa20', 'aboveMa60'];
   for (const k of keys) ok(f[k] !== undefined, '因子字段存在: ' + k);
+  eq(f.limitUpAge20, 21, '近20日没有涨停时距最近涨停为21（表示无近期记录）');
   ok(f.aboveMa20 && f.aboveMa60, '单调上涨 → 站上 MA20/MA60');
   eq(f.maAlign, 3, '单调上涨 → 均线多头排列 3/3');
   near(f.maAlignPct, 1, 1e-9, 'maAlignPct = 1');
@@ -703,12 +817,18 @@ async function testIndicators() {
   };
   eq(I.computeFactors(limitKline, '000530').limitUpCount20, 2,
     '主板 K 线按 10% 涨停阈值统计近 20 日涨停次数');
+  eq(I.computeFactors(limitKline, '000530').limitUpAge20, 9,
+    '最近一次主板涨停距末根K线9个交易日');
+  eq(I.computeFactors(limitKline, '000530', 70).limitUpAge20, 0,
+    '将涨停日指定为计算截止日时距最近涨停为0');
   eq(I.computeFactors(limitKline, '300001').limitUpCount20, 0,
     '创业板 10% 日涨幅不按 20% 涨停统计');
   const growthClose = limitClose.slice();
   growthClose[70] = 12.1;
   eq(I.computeFactors({ ...limitKline, close: growthClose }, '300001').limitUpCount20, 1,
     '创业板 K 线按 20% 涨停阈值识别约 21% 涨幅');
+  eq(I.computeFactors({ ...limitKline, close: growthClose }, '300001').limitUpAge20, 9,
+    '创业板最近涨停近期性按20%涨幅限制识别');
   const partialVol = new Float64Array(80).fill(100);
   partialVol[79] = 10;
   const partialKline = { ...limitKline, vol: partialVol };
@@ -974,6 +1094,7 @@ async function testStrategy() {
   eq(ztRows[0].sealed, true, '涨停池里有 → 视为已封板');
   eq(ztRows[0].ztStreak, 2, '连板高度取自涨停池 lbc');
   eq(ztRows[0].ztFirst, 93500, '首次封板时间取自涨停池 fbt');
+  eq(ztRows[0].ztBreaks, 1, '炸板次数取自涨停池 zbc');
   eq(ztRows[0].ztTiming, 90, '异动分：早盘封板 100 − 炸板 1 次 10 = 90');
   near(ztRows[0].ztSeal, 100, 1e-9, '封单 5000 万 / 流通 10 亿 → 封板强度封顶 100');
   inRange(ztRows[0].ztHeat, 0, 100, '热度分在 [0,100]', '实际 ' + ztRows[0].ztHeat);
@@ -984,6 +1105,7 @@ async function testStrategy() {
   );
   eq(ztNone[0].sealed, false, '不在涨停池 → 未封板');
   eq(ztNone[0].ztSeal, 0, '未封板且无封单数据 → 封板强度 0');
+  ok(Number.isNaN(ztNone[0].ztBreaks), '缺少涨停池炸板数据时不伪造为0次');
   eq(ztNone[0].ztStreak, 0, '不在涨停池 → 连板高度 0');
 
   // scoreCandidates：构造 5 只，因子单调
@@ -1158,32 +1280,88 @@ async function testStrategy() {
     { code: 'E2', amount: 1e8, turnover: 20, volRatio: 1.3 },
     { code: 'E3', amount: 3e8, turnover: 46, volRatio: 1.3 },
     { code: 'E4', amount: 3e8, turnover: 20, volRatio: 0.8 },
+    { code: 'E5', amount: 3e8, turnover: 51, volRatio: 1.3 },
   ], 'emotionRelay').map((r) => r.code);
-  eq(relayStage1.join(','), 'E1,E4', '情绪接力快照初筛不依赖可能缺失的盘中量比');
+  eq(relayStage1.join(','), 'E1,E3,E4', '情绪接力允许高换手样本但仍保留 50% 上限');
+
+  const momentumStage1 = S.applyStage1([
+    { code: 'M-S1', amount: 3e8, turnover: 3, volRatio: 0.2, chgPct: -4 },
+    { code: 'M-S2', amount: 3e8, turnover: 1.5, volRatio: 2, chgPct: 4 },
+  ], 'momentum').map((r) => r.code);
+  eq(momentumStage1.join(','), 'M-S1',
+    '趋势动量快照门槛不再重复卡当天涨幅与量比');
+
+  const referenceRelaySamples = [
+    { code: '002579', amount: 3.14e9, turnover: 26.08, mom20: 0.81, mom5: 0.12,
+      slope20: 0.3, dd: -0.021, rsi: 85.5, limitUpCount20: 6,
+      limitUpAge20: 2, vr: 1.19 },
+    { code: '002242', amount: 4.98e9, turnover: 14.53, mom20: 0.904, mom5: 0.1,
+      slope20: 0.2, dd: 0, rsi: 79.9, limitUpCount20: 5, limitUpAge20: 1, vr: 1.49 },
+    { code: '000530', amount: 3.06e9, turnover: 33.04, mom20: 0.951, mom5: 0.2,
+      slope20: 0.4, dd: 0, rsi: 74.7, limitUpCount20: 7, limitUpAge20: 0, vr: 1.20 },
+  ];
+  eq(S.applyStage1(referenceRelaySamples, 'emotionRelay').length, 3,
+    '中京电子、九阳股份、冰山冷热样本均通过情绪接力快照门槛');
+  eq(S.applyStage2(referenceRelaySamples, 'emotionRelay').length, 3,
+    '三只参考样本的完整日K因子均通过情绪接力核心门槛');
 
   /* ---------- stage2：因子门槛 ---------- */
   const s2in = [
-    { code: 'M1', maAlign: 3, mom20: 0.1, dd: -0.05, rsi: 60 },
-    { code: 'M2', maAlign: 2, mom20: 0.1, dd: -0.05, rsi: 60 },
-    { code: 'M3', maAlign: 3, mom20: -0.02, dd: -0.05, rsi: 60 },
-    { code: 'M4', maAlign: 3, mom20: 0.1, dd: -0.30, rsi: 60 },
-    { code: 'M5', maAlign: 3, mom20: 0.1, dd: -0.05, rsi: 90 },
+    { code: 'M1', maAlign: 3, mom20: 0.1, mom5: 0.1, slope20: 0.3, dd: -0.05, rsi: 60 },
+    { code: 'M2', maAlign: 2, mom20: 0.1, mom5: 0.02, slope20: 0.1, dd: -0.05, rsi: 60 },
+    { code: 'M3', maAlign: 3, mom20: -0.02, mom5: 0.1, slope20: 0.3, dd: -0.05, rsi: 60 },
+    { code: 'M4', maAlign: 3, mom20: 0.1, mom5: 0.1, slope20: 0.2, dd: -0.30, rsi: 60 },
+    { code: 'M5', maAlign: 3, mom20: 0.1, mom5: 0.1, slope20: 0.2, dd: -0.05, rsi: 90 },
   ];
   const s2out = S.applyStage2(s2in, 'momentum').map((r) => r.code);
-  eq(s2out.join(','), 'M1', '趋势动量 stage2 只留全条件满足的');
+  eq(s2out.join(','), 'M1,M2,M4,M5',
+    '趋势动量要求20日动量、5日动量和20日斜率均为正');
+  eq(S.applyStage2([
+    { code: 'B1', mom20: -0.05, mom5: 0.02, slope20: 0.1, atrp: 0.1 },
+    { code: 'B2', mom20: -0.05, mom5: -0.01, slope20: 0.1, atrp: 0.1 },
+  ], 'balanced').map((r) => r.code).join(','), 'B1',
+  '均衡策略要求短期动量与斜率为正');
+  eq(S.applyStage2([
+    { code: 'R1', dd: -0.2, atrp: 0.1, mom5: 0.02, slope20: 0.1, vr: 1 },
+    { code: 'R2', dd: -0.2, atrp: 0.1, mom5: 0.02, slope20: 0.1, vr: 0.8 },
+    { code: 'R3', dd: -0.2, atrp: 0.1, mom5: 0.02, slope20: 0.1 },
+  ], 'reversal').map((r) => r.code).join(','), 'R1',
+  '超跌反弹要求短动量转正、斜率向上且K线量比达标，量比缺失即拦截');
+  eq(S.applyStage2([
+    { code: 'D1', leader: 61, limitUpCount20: 1 },
+    { code: 'D2', leader: 61, limitUpCount20: 0 },
+  ], 'dragon').map((r) => r.code).join(','), 'D1',
+  '龙头战法要求至少一次近20日涨停确认');
+  eq(S.applyStage2([
+    { code: 'Z1', ztTiming: 40, ztSeal: 20, ztBreaks: 1, activity: 0, vr: 0 },
+    { code: 'Z2', ztTiming: 40, ztSeal: 20, ztBreaks: 2 },
+    { code: 'Z3', ztTiming: 40, ztSeal: 20, ztBreaks: NaN },
+  ], 'limitup').map((r) => r.code).join(','), 'Z1',
+  '涨停战法要求封板强度达标、炸板最多一次且炸板数据必须可用');
   const relayStage2 = S.applyStage2([
     { code: 'R1', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
-      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 1.2 },
+      dd: -0.05, rsi: 70, limitUpCount20: 2, limitUpAge20: 1, vr: 1.2 },
     { code: 'R2', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
-      dd: -0.05, rsi: 70, limitUpCount20: 0, vr: 1.2 },
+      dd: -0.05, rsi: 70, limitUpCount20: 0, limitUpAge20: 21, vr: 1.2 },
     { code: 'R3', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: -0.1,
-      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 1.2 },
+      dd: -0.05, rsi: 70, limitUpCount20: 2, limitUpAge20: 1, vr: 1.2 },
     { code: 'R4', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
-      dd: -0.05, rsi: 70, limitUpCount20: 2, vr: 0.8 },
+      dd: -0.05, rsi: 70, limitUpCount20: 2, limitUpAge20: 1, vr: 0.8 },
     { code: 'R5', maAlign: 3, mom20: 0.15, mom5: 0.08, slope20: 0.3,
-      dd: -0.05, rsi: 70, limitUpCount20: 2 },
+      dd: -0.05, rsi: 70, limitUpCount20: 2, limitUpAge20: 1 },
+    { code: 'R6', maAlign: 1, mom20: 0.15, mom5: -0.08, slope20: 0,
+      dd: -0.05, rsi: 70, limitUpCount20: 2, limitUpAge20: 1, vr: 1.2 },
+    { code: 'R7', mom20: 0.15, mom5: 0.08, slope20: 0.3, dd: -0.02,
+      rsi: 85.5, limitUpCount20: 6, limitUpAge20: 4, vr: 1.19 },
+    { code: 'R8', mom20: 0.15, mom5: 0.08, slope20: 0.3, dd: -0.02,
+      rsi: 90.1, limitUpCount20: 6, limitUpAge20: 1, vr: 1.19 },
+    { code: 'R9', mom20: 0.15, mom5: 0.08, slope20: 0.3, dd: -0.02,
+      rsi: 70, limitUpCount20: 6, limitUpAge20: 5, vr: 1.19 },
+    { code: 'R10', mom20: 0.15, mom5: 0.08, slope20: 0.3, dd: -0.02,
+      rsi: 70, limitUpCount20: 6, vr: 1.19 },
   ], 'emotionRelay').map((r) => r.code);
-  eq(relayStage2.join(','), 'R1', '情绪接力因子门槛要求量能、趋势共振、情绪点火与受控回撤');
+  eq(relayStage2.join(','), 'R1,R7',
+    '情绪接力要求短动量与斜率向上，且最近5个交易日内有涨停');
 
   /* ---------- 保底放宽：绝不给空结果 ---------- */
   const FS = (await import(url('universe.js'))).FilterStats;
@@ -1409,7 +1587,24 @@ async function testPlan() {
   ok(pnl && pnl.pnlPct > 0, '盈亏比例 > 0');
   const pnl2 = P.positionPnl(pos, 19);
   ok(pnl2 && pnl2.pnl < 0, '跌到 19 元 → 亏损');
+  eq(P.positionPnl(pos, null), null, '缺少行情时不把 null 当成 0 元触发止损');
+  eq(P.positionPnl(pos, 0), null, '零价行情不生成持仓盈亏');
+  eq(P.positionPnl({ ...pos, cost: null }, 21), null, '无效持仓成本不生成盈亏');
   info('持仓盈亏', `${pnl.pnl.toFixed(2)} 元 (${pnl.pnlPct.toFixed(2)}%)`);
+
+  const PositionsView = await import(url('views/positions.js'));
+  const stockCatalog = [
+    { code: '600519', name: '贵州茅台' },
+    { code: '000858', name: '五粮液' },
+    { code: '600000', name: '浦发银行' },
+    { code: '002000', name: '浦发银行' },
+  ];
+  eq(PositionsView.findStockMatches('贵州茅台', stockCatalog)[0].code, '600519',
+    '输入完整股票名称可精确关联代码');
+  eq(PositionsView.findStockMatches('贵州', stockCatalog)[0].name, '贵州茅台',
+    '输入部分股票名称可联想匹配');
+  eq(PositionsView.findStockMatches('浦发银行', stockCatalog).length, 2,
+    '同名股票同时返回供用户选择');
 }
 
 /* ============================================================
@@ -1500,7 +1695,7 @@ async function testBacktest() {
    ============================================================ */
 
 async function testApiOffline() {
-  const A = await import(url('api.js'));
+  const A = await import(url('api.js') + '?offline-test');
   const E = await import(url('engine.js'));
   describe('api.js · 解析与常量（离线部分）');
 
@@ -1518,6 +1713,24 @@ async function testApiOffline() {
   eq(A.FS_ALL, 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23', '全市场 fs 范围正确');
 
   const Store = await import(url('store.js') + '?openDB-retry-test');
+  const dailyBars = {
+    dates: ['2026-12-03'],
+    open: new Float64Array([7.5]),
+    close: new Float64Array([7.6]),
+    high: new Float64Array([7.7]),
+    low: new Float64Array([7.4]),
+    vol: new Float64Array([100]),
+    amt: new Float64Array([76000]),
+    n: 1,
+  };
+  Store.klineAppendToday(dailyBars, '20261204', 8, 8.2, 7.8, 8, 100);
+  eq(dailyBars.n, 2, '追加当日 K 线只新增一根');
+  eq(dailyBars.dates[1], '2026-12-04', '新增日 K 使用统一 ISO 日期');
+  Store.klineAppendToday(dailyBars, '20261204', 8, NaN, NaN, 8.05, 120);
+  eq(dailyBars.n, 2, '紧凑日期与 ISO 日期相同，不会重复追加当天 K 线');
+  eq(dailyBars.high[1], 8.2, '当日快照缺少最高价时保留已有有效高点');
+  eq(dailyBars.low[1], 7.8, '当日快照缺少最低价时保留已有有效低点');
+
   const originalIndexedDB = globalThis.indexedDB;
   let openAttempts = 0;
   try {
@@ -1562,6 +1775,58 @@ async function testApiOffline() {
     else globalThis.indexedDB = originalIndexedDB;
   }
 
+  const SnapshotStore = await import(url('store.js') + '?snapshot-save-regression');
+  const savedSnapshot = [];
+  const snapshotObjectStore = {
+    clear: () => { savedSnapshot.length = 0; },
+    put: (row) => {
+      if (!row.code) throw new Error('missing snapshot primary key');
+      savedSnapshot.push({ ...row });
+    },
+    getAll: () => {
+      const req = {};
+      setTimeout(() => {
+        req.result = savedSnapshot.map((row) => ({ ...row }));
+        req.onsuccess();
+      }, 0);
+      return req;
+    },
+  };
+  const snapshotDb = {
+    objectStoreNames: { contains: () => true },
+    transaction: () => {
+      const transaction = { objectStore: () => snapshotObjectStore };
+      setTimeout(() => {
+        if (transaction.oncomplete) transaction.oncomplete();
+      }, 0);
+      return transaction;
+    },
+  };
+  const originalSnapshotIndexedDB = globalThis.indexedDB;
+  try {
+    globalThis.indexedDB = {
+      open: () => {
+        const req = {};
+        setTimeout(() => {
+          req.result = snapshotDb;
+          req.onsuccess();
+        }, 0);
+        return req;
+      },
+    };
+    eq(await SnapshotStore.snapshotSaveAll([
+      { f12: '600001', f14: '测试沪股' },
+      { code: '000001', f12: '000001', f14: '测试深股' },
+    ]), 2, '保存全市场快照时为原始行情行补齐 IndexedDB 主键');
+    const restoredRows = await SnapshotStore.snapshotLoadAll();
+    eq(restoredRows.length, 2, '全市场快照可从 IndexedDB 读回');
+    eq(restoredRows[0].code, '600001', '快照主键由 f12 证券代码生成');
+    eq(restoredRows[0].f14, '测试沪股', '保存快照时保留原始行情字段');
+  } finally {
+    if (originalSnapshotIndexedDB === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = originalSnapshotIndexedDB;
+  }
+
   // parseKlines：注意顺序是 开/收/高/低
   const parsed = A.parseKlines([
     '2026-10-24,10.00,10.50,10.80,9.90,12345,13000000.00',
@@ -1576,6 +1841,22 @@ async function testApiOffline() {
   eq(parsed.vol[0], 12345, '成交量解析正确');
   eq(parsed.amt[0], 13000000, '成交额解析正确');
   ok(parsed.close instanceof Float64Array, 'close 为 Float64Array（省内存）');
+  const unordered = A.parseKlines([
+    '2026-10-25,10.50,10.60,10.70,10.40,22345,24000000.00',
+    '2026-10-24,10.00,10.50,10.80,9.90,12345,13000000.00',
+  ]);
+  eq(unordered.dates[0], '2026-10-24', 'K 线输入乱序时按日期升序归一');
+  eq(unordered.close[1], 10.60, 'K 线排序后 OHLCV 字段保持对应');
+  ok(A.klineDisplayQuality(unordered).ok, '上市时间较短但日期连续的 K 线仍可绘图');
+  ok(!A.klineQuality(unordered).ok, '短历史日 K 仍不作为完整策略样本');
+  ok(!A.klineQuality({
+    n: 2,
+    dates: ['2026-10-25', '2026-10-24'],
+  }).ok, '缓存中的倒序日 K 被质量检查拦截');
+  ok(!A.klineQuality({
+    n: 2,
+    dates: ['2026-10-24', '2026-10-24'],
+  }).ok, '缓存中的重复日期日 K 被质量检查拦截');
   const parsedMinute = A.parseKlines([
     '2026-11-13 09:31,10.00,10.08,10.10,9.98,1234,124000.00',
     '2026-11-13 09:32,10.08,10.05,10.09,10.02,1567,157000.00',
@@ -1584,6 +1865,7 @@ async function testApiOffline() {
   eq(parsedMinute.dates[1], '2026-11-13 09:32', '分钟 K 线保留时间戳');
   const C = await import(url('charts.js'));
   let chartCalls = 0;
+  const chartLabels = [];
   const chartCanvas = {
     style: {},
     parentElement: { clientWidth: 320 },
@@ -1595,7 +1877,7 @@ async function testApiOffline() {
       lineTo: () => {},
       stroke: () => {},
       setLineDash: () => {},
-      fillText: () => {},
+      fillText: (text) => { chartLabels.push(String(text)); },
       fillRect: () => {},
     }),
   };
@@ -1603,11 +1885,13 @@ async function testApiOffline() {
   globalThis.window = { devicePixelRatio: 1 };
   try {
     C.drawMinuteLine(chartCanvas, parsedMinute, { prevClose: 10.02 });
+    C.drawKline(chartCanvas, parsed, { bars: 2, height: 210 });
   } finally {
     if (originalWindow === undefined) delete globalThis.window;
     else globalThis.window = originalWindow;
   }
   ok(chartCanvas.width > 0 && chartCalls > 0, '分钟走势图绘制价格曲线与参考线');
+  ok(chartLabels.includes('10-24') && chartLabels.includes('10-25'), '日 K 图标出实际日期范围');
 
   // ymd
   const y = A.ymd(new Date(2026, 9, 26));
@@ -1619,7 +1903,41 @@ async function testApiOffline() {
   eq(err.name, 'ApiError', 'ApiError.name 正确');
   eq(err.url, 'http://x', 'ApiError 保留 url');
 
+  let failedRequestError = null;
   const originalFetch = globalThis.fetch;
+  let failedRequestCount = 0;
+  globalThis.fetch = async () => {
+    failedRequestCount++;
+    throw new TypeError('Failed to fetch');
+  };
+  try {
+    await A.getJSON('https://quotes.example.test/data', {
+      retry: 1, jsonp: false, rotate: false, timeout: 100,
+    });
+  } catch (e) {
+    failedRequestError = e;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  ok(failedRequestError instanceof A.ApiError, '网络请求耗尽重试后包装为 ApiError');
+  eq(failedRequestCount, 2, '失败请求次数与 HTTP 尝试计数一致');
+  eq(failedRequestError && failedRequestError.attempts, 2, 'ApiError 记录该接口的实际请求次数');
+  eq(failedRequestError && failedRequestError.host, 'quotes.example.test', 'ApiError 记录失败主机');
+
+  const T = await import(url('views/today.js'));
+  const sampleTime = Date.parse('2026-12-03T10:00:00');
+  const currentData = { loadedAt: sampleTime };
+  eq(T.getTodayDataStatus(currentData, 'morning', sampleTime + 300000).stale,
+    false, '行情恰好 5 分钟时不提示过旧');
+  eq(T.getTodayDataStatus(currentData, 'morning', sampleTime + 300001).stale,
+    true, '交易时段超过 5 分钟提示过旧');
+  const closedStatus = T.getTodayDataStatus(currentData, 'closed', sampleTime + 600000);
+  eq(closedStatus.stale, false, '非交易时段不触发过旧告警');
+  ok(closedStatus.notice.includes('已收盘'), '非交易时段显示市场状态说明');
+  const unconfirmedStatus = T.getTodayDataStatus(currentData, 'unconfirmed', sampleTime + 600000);
+  eq(unconfirmedStatus.stale, false, '未确认交易日时不触发过旧告警');
+  ok(unconfirmedStatus.notice.includes('未能确认今日是否为交易日'), '未确认交易日时不伪报已收盘');
+
   globalThis.fetch = async (input) => {
     const requestUrl = new URL(String(input));
     const page = Number(requestUrl.searchParams.get('pn'));
@@ -1643,6 +1961,30 @@ async function testApiOffline() {
   }
   ok(pageError instanceof A.ApiError, '分页失败时不返回不完整列表');
   ok(pageError && pageError.message.includes('第 2 页'), '分页失败错误指出失败页码');
+
+  let pageTwoAttempts = 0;
+  globalThis.fetch = async (input) => {
+    const page = Number(new URL(String(input)).searchParams.get('pn'));
+    if (page === 2 && ++pageTwoAttempts <= 4) return new Response('', { status: 503 });
+    const start = (page - 1) * 100;
+    const count = page === 1 ? 100 : 1;
+    return new Response(JSON.stringify({
+      data: {
+        total: 101,
+        diff: Array.from({ length: count }, (_, i) => ({ f12: String(start + i + 1) })),
+      },
+    }), { status: 200 });
+  };
+  let recoveredRows = [];
+  try {
+    recoveredRows = await A.fetchList('m:0+t:6', 'f12', {
+      pageSize: 100, limit: 2, requireComplete: true,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  eq(recoveredRows.length, 101, '分页短暂失败后补拉成功并返回完整行情');
+  eq(pageTwoAttempts, 5, '补拉只重试失败分页，不重复请求已成功分页');
 
   const minuteFetch = globalThis.fetch;
   let minuteUrl = '';
@@ -1679,6 +2021,8 @@ async function testApiOffline() {
   ok(E.isTradingDate({ dates: ['2026-10-26'] }, tradingDay), '指数日 K 当天有记录 → 交易日');
   ok(!E.isTradingDate({ dates: ['2026-10-23'] }, tradingDay), '指数日 K 停留在前一交易日 → 休市');
   ok(!E.isTradingDate(null, tradingDay), '缺少指数日 K 时不假定为交易日');
+  ok(E.isTradingDate(null, tradingDay, '2026-10-26'), '精简缓存保留的交易日匹配当天');
+  ok(!E.isTradingDate(null, tradingDay, '2026-10-23'), '精简缓存的旧交易日不能确认今天');
 }
 
 /* ============================================================
@@ -1729,30 +2073,17 @@ async function testLive() {
   ok(boards.length > 900, '板块数 > 900', '实际 ' + boards.length);
 
   // 3. 建池
-  const { pool, stats } = U.buildUniverse(rows, { capital: 50000, maxPicks: 5 });
+  const { pool } = U.buildUniverse(rows, { capital: 50000, maxPicks: 5 });
   console.log('  股票池 ' + pool.length + ' 只');
-  // 池规模随「时点 + 当日成交额/换手/涨跌停分布」波动很大，不能写死窄区间：
-  //   · 成交额阈值（≥1 亿）是当日「累计值」→ 早盘只有少数票累计过线，越接近收盘越多
-  //   · 普跌日涨停票少 → 被「剔除涨停」刷掉的少，池子也更大
-  // 实测：同日 14:30 之后 1097~2023 只；而 09:44 仅 201 只（当时全市场成交额 ≥1 亿的只有 738 只）。
-  // 产品的设计用途是「尾盘 5 分钟下单」，因此量级断言只在尾盘时段启用；
-  // 其余时段只保证「没有被清空」，真正的硬约束由下面 0 ST / 0 超 800 亿 / 0 只创业板等断言保证。
-  const nowMin = new Date().getHours() * 60 + new Date().getMinutes();
-  const tailSession = nowMin >= 870; // 14:30 之后视为尾盘
   const hhmm = String(new Date().getHours()).padStart(2, '0') + ':' + String(new Date().getMinutes()).padStart(2, '0');
-  inRange(pool.length, 50, 2800, '股票池规模在 [50,2800]', '实际 ' + pool.length);
+  ok(pool.length > 0 && pool.length <= rows.length,
+    '基础股票池非空且不超过全市场快照', `实际 ${pool.length}/${rows.length}`);
   const poolRatio = pool.length / rows.length;
-  if (tailSession) {
-    inRange(pool.length, 800, 2800, '尾盘时段股票池规模在 [800,2800]', '实际 ' + pool.length);
-    inRange(poolRatio, 0.1, 0.6, '尾盘时段股票池占全市场比例在 [10%,60%]', '实际 ' + (poolRatio * 100).toFixed(1) + '%');
-  } else {
-    info('股票池规模', `${pool.length} 只 · ${hhmm} 盘中——成交额阈值为当日累计值，早盘池子偏小属正常，量级断言仅在 14:30 后启用（当前占全市场 ${(poolRatio * 100).toFixed(1)}%）`);
-  }
+  info('股票池规模', `${pool.length} 只 · ${hhmm} · 占全市场 ${(poolRatio * 100).toFixed(1)}%（策略专属条件在后续阶段筛选）`);
   ok(pool.every((s) => !U.isST(s.name)), '池内 0 只 ST 股');
   ok(pool.every((s) => s.mktCap <= 800e8), '池内 0 只市值 > 800 亿');
   ok(pool.every((s) => s.mktCap >= 20e8), '池内 0 只市值 < 20 亿');
   ok(pool.every((s) => s.price > 2), '池内 0 只价格 ≤ 2 元');
-  ok(pool.every((s) => s.amount >= 1e8), '池内 0 只成交额 < 1 亿');
   // 用户硬性要求（m03907）：排除创业板。真实数据上必须 0 只 300/301 开头。
   const chiNext = pool.filter((s) => s.code.startsWith('300') || s.code.startsWith('301'));
   ok(chiNext.length === 0, '池内 0 只创业板（300/301）',

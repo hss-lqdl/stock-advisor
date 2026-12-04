@@ -226,6 +226,43 @@ export function annotatePool(pool, ml) {
   };
 }
 
+/** 为近一周 Top 6 板块选取成交额靠前的 5 只成分股。 */
+export function topBoardConstituents(stocks, ml) {
+  const boards = ml.top.slice(0, 6);
+  const members = new Map(boards.map((board) => [board.name, new Map()]));
+
+  for (const stock of stocks || []) {
+    const code = String(stock.code || '').trim();
+    const name = String(stock.name || '').trim();
+    if (!code || !name) continue;
+
+    const concepts = new Set(String(stock.concepts || '').split(',').map((x) => x.trim()));
+    const rawIndustry = String(stock.industry || '').trim();
+    const industry = stripRoman(rawIndustry);
+    for (const board of boards) {
+      if (concepts.has(board.name) || rawIndustry === board.name || industry === board.name) {
+        members.get(board.name).set(code, {
+          code,
+          name,
+          price: stock.price,
+          chgPct: stock.chgPct,
+          amount: stock.amount,
+        });
+      }
+    }
+  }
+
+  return boards.map((board) => {
+    const constituents = [...members.get(board.name).values()];
+    constituents.sort((a, b) => {
+      const amountA = Number.isFinite(a.amount) ? a.amount : -Infinity;
+      const amountB = Number.isFinite(b.amount) ? b.amount : -Infinity;
+      return amountB - amountA || a.code.localeCompare(b.code);
+    });
+    return { name: board.name, stocks: constituents.slice(0, 5) };
+  });
+}
+
 /**
  * 主线热度趋势：把每天 Top 板块的得分拼成时间序列。
  * 优先用本地历史（boardDaily），不足时用 f109 估算。

@@ -57,6 +57,7 @@ gh-pages   ← 只有 web/ 目录的内容，GitHub Pages 从这里发布
 ```powershell
 $env:GH_TOKEN = "github_pat_xxx"
 node tools/publish-pages.mjs
+npm run verify:live     # 发布后检查远端预缓存资源和版本
 ```
 
 或：
@@ -98,11 +99,15 @@ npm run publish
 改完代码后：
 
 ```powershell
-npm test              # 离线自测
-npm run test:live     # 联网自测（需交易时段数据）
+npm run release:check # 离线自测 + 版本/静态资源预检
+npm run test:live     # 可选：联网自测（需要行情接口可用）
 $env:GH_TOKEN = "github_pat_xxx"
 node tools/publish-pages.mjs
 ```
+
+发布脚本会再次检查 `main` 分支、干净工作区、版本号与预缓存资源，并运行离线自测。
+请先审阅并提交准备发布的改动；脚本不会替你提交，也不会发布未提交的文件。
+若联网行情接口不可用，`test:live` 不能作为通过依据；应记录失败/跳过项，并确认离线自测及发布预检全绿。
 
 手机上打开应用 → 若 `web/sw.js` 的 `VERSION` 变了，Service Worker 会自动拉新版本。
 **改动任何被预缓存的 JS/CSS 后必须 bump `VERSION`**，否则手机上还跑旧代码。

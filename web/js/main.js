@@ -4,20 +4,25 @@
    这是唯一的「有状态」模块，其余模块都是纯函数或纯视图。
    ============================================================ */
 
-import { fetchIndexes, fetchQuotes, fetchMinuteKline, ymd } from './api.js';
 import {
-  loadAll, refreshPoolOnly, analyze, rebuildPool, marketPhase, isTradingDate, msToTail,
+  fetchIndexes, fetchQuotes, fetchMinuteKline, fetchKline, klineDisplayQuality, ymd,
+} from './api.js';
+import {
+  loadAll, restoreFromCache, refreshPoolOnly, analyze, rebuildPool, marketPhase, isTradingDate, msToTail,
 } from './engine.js';
 import { settingsLoad, metaGet, metaSet, klinesGet } from './store.js';
 import { computeFactors } from './indicators.js';
+import { resolveFilterConfig } from './filters.js';
+import { topBoardConstituents } from './mainline.js';
+import { normalizeStock } from './universe.js';
 import {
   $, el, toast, showProgress, hideProgress, openSheet, closeSheet,
   copyText, nowHHMMSS, fmtInt, fmtPctRaw, updown,
 } from './ui.js';
 import { createStockCharts } from './stock-charts.js';
-import { FACTOR_LABELS, factorLabel, getStrategy } from './strategy.js';
+import { FACTOR_LABELS, factorLabel, getStrategy, strategyFilter } from './strategy.js';
 import { TAIL_WINDOW_TEXT } from './constants.js';
-import { renderToday } from './views/today.js';
+import { renderToday, updateTodayDataStatus } from './views/today.js';
 import { renderMainline } from './views/mainline.js';
 import { renderPicks } from './views/picks.js';
 import { renderPositions } from './views/positions.js';
@@ -33,6 +38,7 @@ const S = {
   loading: false,
   error: '',
   tab: 'today',
+  indexDate: '',
   quotes: new Map(),    // 持仓 Tab 用的实时行情
   tailTimer: null,
   tailRefreshing: false,
@@ -63,6 +69,11 @@ async function boot() {
   // 1) 先用本地缓存秒开（A2：冷启动 ≤8 秒出首屏）
   const restored = await restoreSlim();
   if (restored) {
+    try {
+      if (await hydrateMainlineStocks(S.result)) saveSlim();
+    } catch (e) {
+      console.warn('无法从本地快照恢复主线成分股', e);
+    }
     render();
     updateBadge();
     hideBoot('已载入上次结果，正在后台刷新…');
@@ -108,12 +119,38 @@ async function restoreSlim() {
         ? Number(steps[steps.length - 1].remain) || 0
         : Number(ps.input) || 0;
     }
+    if (!slim.strategyFilters && slim.strategy) {
+      const settings = S.settings || {};
+      const filterConfig = resolveFilterConfig(settings.filterConfig, settings);
+      const filters = strategyFilter(slim.strategy, filterConfig);
+      slim.strategyFilters = {
+        key: slim.strategy,
+        name: slim.strategyName,
+        stage1: filters.stage1.map((f) => f.label),
+        stage2: filters.stage2.map((f) => f.label),
+      };
+    }
     S.result = slim;
     S.indexes = (await metaGet(IDX_KEY, [])) || [];
+    S.indexDate = String(slim.indexDate || '').replace(/-/g, '');
     return true;
   } catch (e) {
     return false;
   }
+}
+
+/** 旧版精简缓存没有成分股时，用本地快照补齐今日页主线展示。 */
+async function hydrateMainlineStocks(result) {
+  if (!result || !result.ml || !Array.isArray(result.ml.top) || !result.ml.top.length) return false;
+  const hasStocks = (result.mainlineStocks || []).some((board) =>
+    Array.isArray(board.stocks) && board.stocks.length > 0,
+  );
+  if (hasStocks) return false;
+
+  const cached = await restoreFromCache();
+  if (!cached || !Array.isArray(cached.rows) || !cached.rows.length) return false;
+  result.mainlineStocks = topBoardConstituents(cached.rows.map(normalizeStock), result.ml);
+  return result.mainlineStocks.some((board) => board.stocks.length > 0);
 }
 
 /** 保存精简结果（去掉 Map/Set 与全量 scored，控制体积） */
@@ -130,11 +167,13 @@ function saveSlim() {
         top: r.ml.top || [],
         bottom: r.ml.bottom || [],
       },
+      mainlineStocks: r.mainlineStocks || [],
       mlStats: r.mlStats,
       poolStats: r.poolStats,
       universeSize: r.universeSize,
       strategyName: r.strategyName,
       strategyPoolCounts: r.strategyPoolCounts,
+      strategyFilters: r.strategyFilters,
       qualifiedCount: r.qualifiedCount,
       factorCount: r.factorCount,
       candidateCount: r.candidateCount,
@@ -145,6 +184,7 @@ function saveSlim() {
       capital: r.capital,
       loadedAt: r.loadedAt,
       refreshedAt: r.refreshedAt,
+      indexDate: S.indexDate,
       picks: (r.picks || []).slice(0, 60).map((x) => ({
         code: x.code, name: x.name, score: x.score, factors: x.factors,
         mainNames: x.mainNames, industry: x.industry, price: x.price,
@@ -187,6 +227,10 @@ async function reload(opt = {}) {
     });
 
     S.state = state;
+    const indexDates = state.indexKl && state.indexKl.dates;
+    if (Array.isArray(indexDates) && indexDates.length) {
+      S.indexDate = String(indexDates[indexDates.length - 1]).replace(/-/g, '');
+    }
     S.result = analyze(state, { settings });
     S.indexes = await fetchIndexes().catch(() => []);
     S.quotes = buildQuotesFromPool();
@@ -200,7 +244,7 @@ async function reload(opt = {}) {
       toast(`数据已刷新 · ${n} 只推荐`);
     }
   } catch (e) {
-    S.error = '数据加载失败：' + (e && e.message ? e.message : String(e));
+    S.error = formatDataError('数据加载失败', e);
     if (!S.result) render();
     else toast('刷新失败，继续显示上次结果');
     console.error(e);
@@ -233,6 +277,7 @@ function render() {
     loading: S.loading && !S.result,
     error: S.error,
     onReload: () => reload({}),
+    phase: effectiveMarketPhase(new Date()),
   };
 
   try {
@@ -245,6 +290,7 @@ function render() {
     } else if (S.tab === 'positions') {
       renderPositions($('#positionsContent'), {
         result: S.result,
+        state: S.state,
         quotes: S.quotes,
         onReload: base.onReload,
         onChanged: () => { refreshPositionsTab(); },
@@ -330,18 +376,36 @@ function switchTab(tab) {
 
 function setClock() {
   const node = $('#clockLine');
-  if (!node) return;
   const now = new Date();
-  let phase = marketPhase(now);
-  if (S.state && ['morning', 'lunch', 'afternoon', 'tail'].includes(phase)
-    && !isTradingDate(S.state.indexKl, now)) {
-    phase = 'closed';
-  }
+  const phase = effectiveMarketPhase(now);
   const label = {
     weekend: '休市', pre: '盘前', auction: '集合竞价', morning: '交易中',
     lunch: '午间休市', afternoon: '交易中', tail: '尾盘', closed: '已收盘',
+    unconfirmed: '交易日待确认',
   }[phase] || '';
-  node.textContent = nowHHMMSS() + (label ? ' · ' + label : '');
+  if (node) node.textContent = nowHHMMSS() + (label ? ' · ' + label : '');
+  updateTodayDataStatus($('#todayContent'), S.result, phase, now.getTime());
+}
+
+function effectiveMarketPhase(now) {
+  const phase = marketPhase(now);
+  if (['morning', 'lunch', 'afternoon', 'tail'].includes(phase)
+    && !isTradingDate(S.state && S.state.indexKl, now, S.indexDate)) {
+    return 'unconfirmed';
+  }
+  return phase;
+}
+
+function formatDataError(prefix, error) {
+  const message = error && error.message ? error.message : String(error);
+  const attempts = error && Number.isFinite(error.attempts) ? error.attempts : 0;
+  const host = error && error.host ? `（接口 ${error.host}）` : '';
+  const diagnostic = attempts
+    ? `失败接口${host}已尝试 ${attempts} 次`
+      + (error.fallbackAttempted ? '，并尝试备用请求方式' : '')
+      + '。'
+    : '';
+  return `${prefix}：${message}。${diagnostic}请检查网络或行情接口状态后，点击右上角刷新重试。`;
 }
 
 function updateBadge() {
@@ -421,7 +485,7 @@ async function tailRefresh() {
     render();
     updateBadge();
   } catch (e) {
-    S.error = '尾盘行情刷新失败：' + (e && e.message ? e.message : String(e));
+    S.error = formatDataError('尾盘行情刷新失败', e);
     console.error('尾盘刷新失败', e);
     render();
   } finally {
@@ -451,6 +515,15 @@ async function openStock(code) {
   let kl = null;
   if (S.state && S.state.klines) kl = S.state.klines.get(codeStr) || null;
   if (!kl) kl = await klinesGet(codeStr).catch(() => null);
+  let dailyError = '';
+  if (kl) {
+    const quality = klineDisplayQuality(kl);
+    if (!quality.ok) {
+      dailyError = `本地日 K 不完整（${quality.reason}）`;
+      kl = null;
+    }
+  }
+  if (!kl && !dailyError) dailyError = '本地暂无日 K 数据';
 
   // 当前生效的策略：评分口径、因子反向标注、评分标题都跟着它走
   const stKey = (r && r.strategy) || (S.settings && S.settings.strategy) || 'balanced';
@@ -493,6 +566,8 @@ async function openStock(code) {
 
   const charts = createStockCharts({
     dailyKline: kl,
+    dailyError,
+    loadDaily: () => fetchKline(codeStr, 250),
     prevClose: stock.prevClose,
     loadMinute: () => fetchMinuteKline(codeStr),
     canAutoRefresh: () => {
@@ -602,6 +677,7 @@ async function openStock(code) {
     title: stock.name || codeStr,
     onClose: () => charts.dispose(),
   });
+  if (!kl) charts.refreshDaily();
   charts.refresh();
 }
 

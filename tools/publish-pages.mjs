@@ -149,10 +149,37 @@ async function api(pathname, { method = 'GET', body } = {}) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function preflight() {
+  step(0, '发布前检查');
+  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).out.trim();
+  if (branch !== SOURCE_BRANCH) {
+    die(`必须在 ${SOURCE_BRANCH} 分支执行发布，当前分支为 ${branch}`);
+  }
+  const status = git(['status', '--porcelain', '--untracked-files=normal']).out.trim();
+  if (status) {
+    die(
+      '工作区存在未提交或未跟踪文件',
+      '发布脚本会推送当前提交，但站点从 web/ 工作区构建。请先检查并提交需要发布的改动，' +
+      '再运行发布脚本，避免源码与站点内容不一致。'
+    );
+  }
+  ok(`分支 ${branch}，工作区干净`);
+
+  for (const script of ['tools/check-release.mjs', 'tools/selftest.mjs']) {
+    try {
+      execFileSync(process.execPath, [path.join(ROOT, script)], { cwd: ROOT, stdio: 'inherit' });
+    } catch (e) {
+      die(`发布前检查失败：${script}`, '修复检查错误后再发布。');
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 async function main() {
   console.log(C.bold('\nGitHub Pages 发布'));
   console.log(C.dim(`仓库 ${OWNER}/${REPO} → ${SITE_URL}`));
+
+  preflight();
 
   if (!TOKEN) die('缺少 GH_TOKEN 环境变量', 'PowerShell 里先执行：\n  $env:GH_TOKEN = "github_pat_xxx"\n然后重跑本脚本。');
 
@@ -207,11 +234,6 @@ async function main() {
 
   // -- 3. 推送源码到 main ----------------------------------------------------
   step(3, `推送源码到 ${SOURCE_BRANCH}`);
-  const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).out.trim();
-  info(`本地当前分支 ${branch} → 远程 ${SOURCE_BRANCH}`);
-  if (branch !== SOURCE_BRANCH) {
-    die(`必须在 ${SOURCE_BRANCH} 分支执行发布，当前分支为 ${branch}`);
-  }
 
   const remote = `https://github.com/${OWNER}/${REPO}.git`;
   const existingRemote = git(['remote', 'get-url', 'origin'], ROOT, { allowFail: true });

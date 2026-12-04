@@ -95,11 +95,24 @@ export async function metaSet(key, value) {
 
 export async function snapshotSaveAll(rows) {
   const { t, s } = await tx('snapshot', 'readwrite');
-  s.clear();
-  for (const r of rows) s.put(r);
+  const saved = [];
+  for (const row of rows || []) {
+    if (!row || typeof row !== 'object') continue;
+    const code = String(row.code || row.f12 || '').trim();
+    if (!code) continue;
+    saved.push({ ...row, code });
+  }
   return new Promise((resolve, reject) => {
-    t.oncomplete = () => resolve(rows.length);
-    t.onerror = () => reject(t.error);
+    t.oncomplete = () => resolve(saved.length);
+    t.onerror = () => reject(t.error || new Error('保存全市场快照失败'));
+    t.onabort = () => reject(t.error || new Error('保存全市场快照事务已中止'));
+    try {
+      s.clear();
+      for (const row of saved) s.put(row);
+    } catch (error) {
+      reject(error);
+      try { t.abort(); } catch (abortError) { /* transaction may already be inactive */ }
+    }
   });
 }
 
@@ -225,13 +238,37 @@ export async function klinesGetMany(codes) {
 /** 把「当日未完成 bar」追加进已有 K 线（若最后一根就是今天则覆盖） */
 export function klineAppendToday(kl, dateStr, o, h, l, c, v) {
   if (!kl || !kl.n) return kl;
+  const normalizeDate = (value) => {
+    const text = String(value || '');
+    if (/^\d{8}$/.test(text)) {
+      return `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`;
+    }
+    return text.slice(0, 10);
+  };
+  const today = normalizeDate(dateStr);
+  const open = Number(o);
+  const close = Number(c);
+  if (!today || !Number.isFinite(open) || !Number.isFinite(close) || open <= 0 || close <= 0) {
+    return kl;
+  }
+  const suppliedHigh = Number(h);
+  const suppliedLow = Number(l);
+  const suppliedVol = Number(v);
+  const validVol = Number.isFinite(suppliedVol) && suppliedVol >= 0;
   const lastDate = kl.dates[kl.n - 1];
-  if (lastDate === dateStr) {
-    kl.open[kl.n - 1] = o;
-    kl.high[kl.n - 1] = h;
-    kl.low[kl.n - 1] = l;
-    kl.close[kl.n - 1] = c;
-    kl.vol[kl.n - 1] = v;
+  if (normalizeDate(lastDate) === today) {
+    const oldHigh = Number(kl.high[kl.n - 1]);
+    const oldLow = Number(kl.low[kl.n - 1]);
+    const highs = [open, close, suppliedHigh, oldHigh]
+      .filter((value) => Number.isFinite(value) && value > 0);
+    const lows = [open, close, suppliedLow, oldLow]
+      .filter((value) => Number.isFinite(value) && value > 0);
+    kl.open[kl.n - 1] = open;
+    kl.high[kl.n - 1] = Math.max(...highs);
+    kl.low[kl.n - 1] = Math.min(...lows);
+    kl.close[kl.n - 1] = close;
+    if (validVol) kl.vol[kl.n - 1] = suppliedVol;
+    if (kl.amt) kl.amt[kl.n - 1] = close * kl.vol[kl.n - 1] * 100;
     return kl;
   }
   const n2 = kl.n + 1;
@@ -241,13 +278,13 @@ export function klineAppendToday(kl, dateStr, o, h, l, c, v) {
     out[n2 - 1] = val;
     return out;
   };
-  kl.dates = [...kl.dates, dateStr];
-  kl.open = grow(kl.open, o);
-  kl.high = grow(kl.high, h);
-  kl.low = grow(kl.low, l);
-  kl.close = grow(kl.close, c);
-  kl.vol = grow(kl.vol, v);
-  kl.amt = grow(kl.amt, c * v * 100);
+  kl.dates = [...kl.dates, today];
+  kl.open = grow(kl.open, open);
+  kl.high = grow(kl.high, Math.max(open, close, Number.isFinite(suppliedHigh) ? suppliedHigh : -Infinity));
+  kl.low = grow(kl.low, Math.min(open, close, Number.isFinite(suppliedLow) ? suppliedLow : Infinity));
+  kl.close = grow(kl.close, close);
+  kl.vol = grow(kl.vol, validVol ? suppliedVol : 0);
+  kl.amt = grow(kl.amt, close * (validVol ? suppliedVol : 0) * 100);
   kl.n = n2;
   return kl;
 }

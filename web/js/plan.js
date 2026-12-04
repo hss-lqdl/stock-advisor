@@ -312,18 +312,22 @@ export function buildConditionText(plan) {
  * @param {number} price 最新价
  */
 export function positionPnl(pos, price) {
-  if (!pos || !isFinite(price)) return null;
-  const cost = pos.cost;
-  const shares = pos.shares;
-  const amount = r2(shares * price);
+  if (!pos || price === null || price === undefined || price === '') return null;
+  const currentPrice = Number(price);
+  const cost = Number(pos.cost);
+  const shares = Number(pos.shares);
+  if (!Number.isFinite(currentPrice) || currentPrice <= 0
+    || !Number.isFinite(cost) || cost <= 0
+    || !Number.isFinite(shares) || shares <= 0) return null;
+  const amount = r2(shares * currentPrice);
   const feeSell = sellFee(amount).total;
-  const pnl = r2((price - cost) * shares - feeSell);
-  const pnlPct = cost > 0 ? r2(((price - cost) / cost) * 100) : 0;
-  const hitStop = pos.stop && price <= pos.stop;
-  const hitTp1 = pos.tp1 && price >= pos.tp1;
-  const hitTp2 = pos.tp2 && price >= pos.tp2;
+  const pnl = r2((currentPrice - cost) * shares - feeSell);
+  const pnlPct = r2(((currentPrice - cost) / cost) * 100);
+  const hitStop = pos.stop && currentPrice <= pos.stop;
+  const hitTp1 = pos.tp1 && currentPrice >= pos.tp1;
+  const hitTp2 = pos.tp2 && currentPrice >= pos.tp2;
   return {
-    price,
+    price: currentPrice,
     amount,
     pnl,
     pnlPct,

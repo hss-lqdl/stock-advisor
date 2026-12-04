@@ -208,11 +208,24 @@ const DEFAULT_RETRY = 3;
 /* ---------------- 基础工具 ---------------- */
 
 export class ApiError extends Error {
-  constructor(msg, url) {
+  constructor(msg, url, details = {}) {
     super(msg);
     this.name = 'ApiError';
     this.url = url;
+    this.attempts = details.attempts || 0;
+    this.fallbackAttempted = details.fallbackAttempted === true;
+    this.cause = details.cause;
+    this.host = details.host || hostOf(url);
   }
+}
+
+function mergeAttemptErrors(previous, current) {
+  return new ApiError(current.message || '请求失败', current.url, {
+    attempts: (previous.attempts || 0) + (current.attempts || 0),
+    fallbackAttempted: previous.fallbackAttempted || current.fallbackAttempted,
+    cause: current,
+    host: current.host,
+  });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -223,9 +236,14 @@ export async function getJSON(url, opts = {}) {
   const retry = opts.retry ?? DEFAULT_RETRY;
   const rotate = opts.rotate !== false;      // 是否启用镜像轮转
   let lastErr = null;
+  let requests = 0;
+  let fallbackAttempted = false;
+  let lastTryUrl = url;
 
   for (let attempt = 0; attempt <= retry; attempt++) {
     const tryUrl = rotate ? rewriteHost(url, attempt) : url;
+    lastTryUrl = tryUrl;
+    requests++;
     try {
       const data = await fetchJSON(tryUrl, timeout);
       markHost(hostOf(tryUrl), true);
@@ -236,6 +254,7 @@ export async function getJSON(url, opts = {}) {
       // JSONP 兜底：仅当这是 fetch 层失败（CORS/网络被拦）且只试一次。
       // 路由 RST 类故障 JSONP 同样会失败，所以不占用重试预算。
       if (attempt === 0 && opts.jsonp !== false && isNetworkError(e)) {
+        fallbackAttempted = true;
         try {
           const data = await jsonpJSON(tryUrl, timeout);
           markHost(hostOf(tryUrl), true);
@@ -249,7 +268,12 @@ export async function getJSON(url, opts = {}) {
       if (attempt < retry) await sleep(Math.min(1500, 200 * Math.pow(2, attempt)));
     }
   }
-  throw lastErr || new ApiError('请求失败', url);
+  const message = lastErr && lastErr.message ? lastErr.message : '请求失败';
+  throw new ApiError(message, lastTryUrl, {
+    attempts: requests,
+    fallbackAttempted,
+    cause: lastErr,
+  });
 }
 
 /** 判断是否属于网络层错误（可尝试 JSONP 兜底） */
@@ -386,10 +410,24 @@ export async function fetchList(fs, fields, opt = {}) {
     `${HOST_PUSH}/api/qt/clist/get?pn=1&pz=${pageSize}&po=1&np=1&${BASE}` +
     `&fid=${sortField}&fs=${encodeURIComponent(fs)}&fields=${fields}`;
 
-  const first = await getJSON(firstUrl, {
-    timeout: opt.timeout || 12000,
-    retry: opt.retry,
-  });
+  let first;
+  try {
+    first = await getJSON(firstUrl, {
+      timeout: opt.timeout || 12000,
+      retry: opt.retry,
+    });
+  } catch (error) {
+    if (opt.retry !== undefined) throw error;
+    await sleep(500);
+    try {
+      first = await getJSON(firstUrl, {
+        timeout: opt.timeout || 12000,
+        retry: DEFAULT_RETRY + 1,
+      });
+    } catch (retryError) {
+      throw mergeAttemptErrors(error, retryError);
+    }
+  }
   const data = first && first.data;
   if (!data) return [];
   // 有时 data.diff 是对象（key 为序号），统一转数组
@@ -402,22 +440,29 @@ export async function fetchList(fs, fields, opt = {}) {
   const pages = opt.pages || Math.ceil(total / pageSize);
   const out = [...firstRows];
 
+  const pageUrls = [];
+  const makePageTask = (url, retry) => async () => {
+    try {
+      const j = await getJSON(url, {
+        timeout: opt.timeout || 12000,
+        retry,
+      });
+      const d = j && j.data;
+      if (!d) throw new ApiError('分页响应无数据', url);
+      if (Array.isArray(d.diff)) return { rows: d.diff };
+      if (d.diff && typeof d.diff === 'object') return { rows: Object.values(d.diff) };
+      throw new ApiError('分页响应格式无效', url);
+    } catch (error) {
+      return { error };
+    }
+  };
   const tasks = [];
   for (let p = 2; p <= pages; p++) {
     const url =
       `${HOST_PUSH}/api/qt/clist/get?pn=${p}&pz=${pageSize}&po=1&np=1&${BASE}` +
       `&fid=${sortField}&fs=${encodeURIComponent(fs)}&fields=${fields}`;
-    tasks.push(async () => {
-      const j = await getJSON(url, {
-        timeout: opt.timeout || 12000,
-        retry: opt.retry,
-      });
-      const d = j && j.data;
-      if (!d) throw new ApiError('分页响应无数据', url);
-      if (Array.isArray(d.diff)) return d.diff;
-      if (d.diff && typeof d.diff === 'object') return Object.values(d.diff);
-      throw new ApiError('分页响应格式无效', url);
-    });
+    pageUrls.push(url);
+    tasks.push(makePageTask(url, opt.retry));
   }
 
   let donePages = 1;
@@ -430,16 +475,46 @@ export async function fetchList(fs, fields, opt = {}) {
     })
     : [];
 
-  const failedPages = rs
-    .map((r, i) => Array.isArray(r) ? null : i + 2)
-    .filter((page) => page !== null);
+  let failedPages = rs
+    .map((r, i) => r && Array.isArray(r.rows) ? null : { page: i + 2, error: r && r.error })
+    .filter(Boolean);
+  if (failedPages.length && opt.retry === undefined) {
+    await sleep(500);
+    const retryBudget = DEFAULT_RETRY + 1;
+    const retried = await withProgress(
+      failedPages.map((x) => makePageTask(pageUrls[x.page - 2], retryBudget)),
+      Math.min(limit, 2),
+    );
+    for (let i = 0; i < failedPages.length; i++) {
+      const pageIndex = failedPages[i].page - 2;
+      const previous = rs[pageIndex] && rs[pageIndex].error;
+      const current = retried[i];
+      if (current && !Array.isArray(current.rows) && previous && current.error) {
+        current.error = mergeAttemptErrors(previous, current.error);
+      }
+      rs[pageIndex] = current;
+    }
+    failedPages = rs
+      .map((r, i) => r && Array.isArray(r.rows) ? null : { page: i + 2, error: r && r.error })
+      .filter(Boolean);
+  }
   if (failedPages.length) {
+    const requestErrors = failedPages.map((x) => x.error).filter(Boolean);
+    const attempts = requestErrors.reduce((max, e) => Math.max(max, e.attempts || 0), 0);
+    const failedRequest = requestErrors
+      .filter((e) => e.url)
+      .sort((a, b) => (b.attempts || 0) - (a.attempts || 0))[0] || null;
     throw new ApiError(
-      `行情分页不完整：第 ${failedPages.join('、')} 页请求失败，共 ${pages} 页`,
-      firstUrl,
+      `行情分页不完整：第 ${failedPages.map((x) => x.page).join('、')} 页请求失败，共 ${pages} 页`,
+      failedRequest ? failedRequest.url : firstUrl,
+      {
+        attempts,
+        fallbackAttempted: requestErrors.some((e) => e.fallbackAttempted),
+        cause: failedRequest,
+      },
     );
   }
-  for (const r of rs) out.push(...r);
+  for (const r of rs) out.push(...r.rows);
 
   // 去重（分页边界可能重复）
   const seen = new Set();
@@ -618,6 +693,12 @@ export async function fetchKlines(codes, lmt = 120, opt = {}) {
 /** 解析 K 线字符串数组 → 列式数组 */
 export function parseKlines(klines) {
   const n = klines.length;
+  const rows = klines.map((line, index) => {
+    const p = line.split(',');
+    return { index, date: p[0], fields: p };
+  });
+  rows.sort((a, b) => a.date.localeCompare(b.date) || a.index - b.index);
+
   const dates = new Array(n);
   const open = new Float64Array(n);
   const close = new Float64Array(n);
@@ -627,7 +708,7 @@ export function parseKlines(klines) {
   const amt = new Float64Array(n);
 
   for (let i = 0; i < n; i++) {
-    const p = klines[i].split(',');
+    const p = rows[i].fields;
     dates[i] = p[0];
     open[i] = +p[1];
     close[i] = +p[2];
@@ -676,18 +757,50 @@ export async function fetchIndexKline(secid = '1.000001', lmt = 250, opt = {}) {
  * @returns {{ok:boolean, reason:string, n:number, maxGap:number}}
  */
 export function klineQuality(kl) {
-  if (!kl || !kl.n) return { ok: false, reason: '空数据', n: 0, maxGap: 0 };
+  const display = klineDisplayQuality(kl);
+  if (!display.ok) return display;
+  const { n, maxGap } = display;
+  if (n < 100) return { ok: false, reason: `只有 ${n} 根`, n, maxGap };
+  return display;
+}
+
+/** 判断日 K 是否适合绘图：允许新股历史较短，但拒绝乱序、缺字段和大空档。 */
+export function klineDisplayQuality(kl) {
+  if (!kl || !Number.isInteger(kl.n) || kl.n < 1) {
+    return { ok: false, reason: '空数据', n: 0, maxGap: 0 };
+  }
   const n = kl.n;
+  const fields = ['dates', 'open', 'close', 'high', 'low', 'vol'];
+  if (fields.some((key) => !kl[key] || kl[key].length < n)) {
+    return { ok: false, reason: 'K 线字段长度不匹配', n, maxGap: 0 };
+  }
   let maxGap = 0;
-  for (let i = 1; i < n; i++) {
+  for (let i = 0; i < n; i++) {
+    const open = kl.open[i];
+    const close = kl.close[i];
+    const high = kl.high[i];
+    const low = kl.low[i];
+    if (![open, close, high, low].every(Number.isFinite)
+      || high < Math.max(open, close) || low > Math.min(open, close) || high < low) {
+      return { ok: false, reason: '价格数据异常', n, maxGap };
+    }
+    if (i === 0) continue;
     const a = Date.parse(kl.dates[i - 1]);
     const b = Date.parse(kl.dates[i]);
-    if (!isFinite(a) || !isFinite(b)) continue;
+    if (!isFinite(a) || !isFinite(b)) {
+      return { ok: false, reason: '日期无效', n, maxGap };
+    }
     const gap = Math.round((b - a) / 86400000);
+    if (gap <= 0) {
+      return {
+        ok: false,
+        reason: gap === 0 ? '日期重复' : '日期倒序',
+        n,
+        maxGap,
+      };
+    }
     if (gap > maxGap) maxGap = gap;
   }
-  if (n < 100) return { ok: false, reason: `只有 ${n} 根`, n, maxGap };
-  // 春节 / 国庆连休最长约 12 天，超过 15 天视为数据缺口
   if (maxGap > 15) return { ok: false, reason: `有 ${maxGap} 天空档`, n, maxGap };
   return { ok: true, reason: '', n, maxGap };
 }

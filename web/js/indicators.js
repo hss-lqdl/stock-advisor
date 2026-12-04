@@ -143,9 +143,11 @@ export function computeFactors(kl, code = '', endIndex) {
   const slope20 = slopePct(close, 20, i);
   const limitUpThreshold = limitPct(code) * 100 - 0.3;
   let limitUpCount20 = 0;
+  let limitUpAge20 = 21;
   for (let k = Math.max(1, i - 19); k <= i; k++) {
     if (close[k - 1] > 0 && (close[k] / close[k - 1] - 1) * 100 >= limitUpThreshold) {
       limitUpCount20++;
+      limitUpAge20 = i - k;
     }
   }
 
@@ -173,7 +175,7 @@ export function computeFactors(kl, code = '', endIndex) {
     ma5, ma10, ma20, ma60,
     rsi, atr, atrp, vol20,
     mom5, mom10, mom20,
-    dd, vr, slope20, limitUpCount20, trend, maAlign,
+    dd, vr, slope20, limitUpCount20, limitUpAge20, trend, maAlign,
     maAlignPct: maAlign / 3,
     // 短期是否强于中期（用于趋势过滤）
     aboveMa20: c > ma20,

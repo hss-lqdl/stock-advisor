@@ -142,10 +142,12 @@ export const FILTER_FIELDS = {
   vr: numField('量比(K线)', '', 1, (s) => s.vr, 'factor', [0, 100]),
   slope20: numField('20日趋势斜率', '%/日', 1, (s) => s.slope20, 'factor', [-100, 100]),
   limitUpCount20: numField('20日涨停次数', '次', 1, (s) => s.limitUpCount20, 'factor', [0, 20]),
+  limitUpAge20: numField('距最近涨停天数', '日', 1, (s) => s.limitUpAge20, 'factor', [0, 20]),
   leader: numField('全市场龙头度', '', 1, (s) => s.leader, 'factor', [0, 100]),
   activity: numField('市场活跃度', '', 1, (s) => s.activity, 'factor', [0, 100]),
   ztTiming: numField('早盘/尾盘异动分', '', 1, (s) => s.ztTiming, 'factor', [0, 100]),
   ztSeal: numField('封板强度', '', 1, (s) => s.ztSeal, 'factor', [0, 100]),
+  ztBreaks: numField('炸板次数', '次', 1, (s) => s.ztBreaks, 'factor', [0, 20]),
   ztHeat: numField('涨停热度', '', 1, (s) => s.ztHeat, 'factor', [0, 100]),
 
   /* --- 文本字段：用 contains / notContains / startsWith --- */
@@ -242,26 +244,23 @@ export const STAGE_RULE_DEFAULTS = {
       { id: 'b1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 1.5 },
       { id: 'b1_turnover', on: true, kind: 'field', field: 'turnover', op: 'between', value: 1, value2: 18 },
       { id: 'b1_volRatio', on: true, kind: 'field', field: 'volRatio', op: '>=', value: 0.8 },
-      { id: 'b1_mktCap', on: true, kind: 'field', field: 'mktCap', op: '<=', value: 600 },
     ],
     stage2: [
       { id: 'b2_mom20', on: true, kind: 'field', field: 'mom20', op: '>', value: -10 },
-      { id: 'b2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 1 },
       { id: 'b2_atrp', on: true, kind: 'field', field: 'atrp', op: '<=', value: 12, note: '（波动可控）' },
+      { id: 'b2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0 },
+      { id: 'b2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0 },
     ],
   },
   momentum: {
     stage1: [
       { id: 'm1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 2 },
       { id: 'm1_turnover', on: true, kind: 'field', field: 'turnover', op: '>=', value: 2 },
-      { id: 'm1_volRatio', on: true, kind: 'field', field: 'volRatio', op: '>=', value: 1.0, note: '（放量）' },
-      { id: 'm1_chgPct', on: true, kind: 'field', field: 'chgPct', op: '>', value: 0 },
     ],
     stage2: [
-      { id: 'm2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 3, strict: true },
       { id: 'm2_mom20', on: true, kind: 'field', field: 'mom20', op: '>', value: 0 },
-      { id: 'm2_ddMag', on: true, kind: 'field', field: 'ddMag', op: '<=', value: 18 },
-      { id: 'm2_rsi', on: true, kind: 'field', field: 'rsi', op: '<=', value: 82, note: '（不追过热）' },
+      { id: 'm2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0 },
+      { id: 'm2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0 },
     ],
   },
   reversal: {
@@ -269,13 +268,13 @@ export const STAGE_RULE_DEFAULTS = {
       { id: 'r1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 1.2 },
       { id: 'r1_mktCap', on: true, kind: 'field', field: 'mktCap', op: '<=', value: 300, note: '（小盘弹性）' },
       { id: 'r1_chgPct', on: true, kind: 'field', field: 'chgPct', op: 'between', value: -8, value2: 3 },
-      { id: 'r1_volRatio', on: true, kind: 'field', field: 'volRatio', op: '>=', value: 0.8 },
     ],
     stage2: [
-      { id: 'r2_mom20', on: true, kind: 'field', field: 'mom20', op: '<', value: 0, note: '（确实跌过）' },
       { id: 'r2_ddMag', on: true, kind: 'field', field: 'ddMag', op: '>=', value: 15 },
-      { id: 'r2_rsi', on: true, kind: 'field', field: 'rsi', op: '<=', value: 50, note: '（超卖区）' },
       { id: 'r2_atrp', on: true, kind: 'field', field: 'atrp', op: '<=', value: 15, note: '（不接崩盘股）' },
+      { id: 'r2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0 },
+      { id: 'r2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0 },
+      { id: 'r2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1, strict: true, note: '（量能回升）' },
     ],
   },
   dragon: {
@@ -285,10 +284,7 @@ export const STAGE_RULE_DEFAULTS = {
     ],
     stage2: [
       { id: 'd2_leader', on: true, kind: 'field', field: 'leader', op: '>=', value: 60 },
-      { id: 'd2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 3, strict: true },
-      { id: 'd2_mom20', on: true, kind: 'field', field: 'mom20', op: '>', value: 0 },
-      { id: 'd2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1.0, note: '（放量）' },
-      { id: 'd2_ddMag', on: true, kind: 'field', field: 'ddMag', op: '<=', value: 15 },
+      { id: 'd2_limitUpCount20', on: true, kind: 'field', field: 'limitUpCount20', op: '>=', value: 1, note: '（近期情绪确认）' },
     ],
   },
   /* 涨停板战法：不剔除已封板（基础规则 limitUp 对本策略不生效，见 engine.limitupPool） */
@@ -297,30 +293,26 @@ export const STAGE_RULE_DEFAULTS = {
       { id: 'z1_chgPct', on: true, kind: 'field', field: 'chgPct', op: '>=', value: 5, note: '（强势异动）' },
       { id: 'z1_turnover', on: true, kind: 'field', field: 'turnover', op: 'between', value: 3, value2: 30, note: '（高参与）' },
       { id: 'z1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 3 },
-      { id: 'z1_volRatio', on: true, kind: 'field', field: 'volRatio', op: '>=', value: 1.5, note: '（放量）' },
-      { id: 'z1_mktCap', on: true, kind: 'field', field: 'mktCap', op: '<=', value: 500 },
     ],
     stage2: [
-      { id: 'z2_activity', on: true, kind: 'field', field: 'activity', op: '>=', value: 70 },
       { id: 'z2_timing', on: true, kind: 'field', field: 'ztTiming', op: '>=', value: 40, note: '（早盘/尾盘异动）' },
-      { id: 'z2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1.2 },
-      { id: 'z2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 2 },
+      { id: 'z2_seal', on: true, kind: 'field', field: 'ztSeal', op: '>=', value: 20, note: '（封板强度）' },
+      { id: 'z2_breaks', on: true, kind: 'field', field: 'ztBreaks', op: '<=', value: 1, strict: true, note: '（最多炸板 1 次）' },
     ],
   },
   emotionRelay: {
     stage1: [
       { id: 'er1_amount', on: true, kind: 'field', field: 'amount', op: '>=', value: 2, note: '（流动性）' },
-      { id: 'er1_turnover', on: true, kind: 'field', field: 'turnover', op: 'between', value: 2, value2: 45, note: '（情绪参与）' },
+      { id: 'er1_turnover', on: true, kind: 'field', field: 'turnover', op: 'between', value: 2, value2: 50, note: '（情绪参与）' },
     ],
     stage2: [
       { id: 'er2_vr', on: true, kind: 'field', field: 'vr', op: '>=', value: 1, strict: true, note: '（最近完整日K量能确认）' },
       { id: 'er2_mom20', on: true, kind: 'field', field: 'mom20', op: '>', value: 0, note: '（中期趋势向上）' },
-      { id: 'er2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0, note: '（短线重新走强）' },
-      { id: 'er2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0, note: '（趋势斜率向上）' },
-      { id: 'er2_maAlign', on: true, kind: 'field', field: 'maAlign', op: '>=', value: 2 },
       { id: 'er2_ddMag', on: true, kind: 'field', field: 'ddMag', op: '<=', value: 20, note: '（不接深度破位）' },
-      { id: 'er2_rsi', on: true, kind: 'field', field: 'rsi', op: '<=', value: 85, note: '（避免极端过热）' },
-      { id: 'er2_limitUpCount20', on: true, kind: 'field', field: 'limitUpCount20', op: '>=', value: 1, note: '（近 20 日有情绪点火）' },
+      { id: 'er2_rsi', on: true, kind: 'field', field: 'rsi', op: '<=', value: 90, note: '（避免极端过热）' },
+      { id: 'er2_mom5', on: true, kind: 'field', field: 'mom5', op: '>', value: 0, note: '（短期转强）' },
+      { id: 'er2_slope20', on: true, kind: 'field', field: 'slope20', op: '>', value: 0, note: '（趋势斜率向上）' },
+      { id: 'er2_limitUpAge20', on: true, kind: 'field', field: 'limitUpAge20', op: '<=', value: 4, strict: true, note: '（最近 5 个交易日有涨停）' },
     ],
   },
 };
@@ -589,15 +581,57 @@ export function resolveFilterConfig(saved, legacy = {}) {
   for (const key of Object.keys(STAGE_RULE_DEFAULTS)) {
     const def = STAGE_RULE_DEFAULTS[key];
     const sv = savedOk && saved.strategies ? saved.strategies[key] : null;
-    const retiredStage1 = key === 'momentum'
-      ? ['m1_mktCap']
-      : key === 'dragon'
-        ? ['d1_mainRank', 'd1_mktCap']
-        : key === 'emotionRelay' ? ['er1_volRatio'] : [];
+    const retiredStage1 = {
+      balanced: ['b1_mktCap'],
+      momentum: ['m1_mktCap', 'm1_volRatio', 'm1_chgPct'],
+      reversal: ['r1_volRatio'],
+      dragon: ['d1_mainRank', 'd1_mktCap'],
+      limitup: ['z1_volRatio', 'z1_mktCap'],
+      emotionRelay: ['er1_volRatio'],
+    }[key] || [];
+    const retiredStage2 = {
+      balanced: ['b2_maAlign'],
+      momentum: ['m2_maAlign', 'm2_ddMag', 'm2_rsi'],
+      reversal: ['r2_mom20', 'r2_rsi'],
+      dragon: ['d2_maAlign', 'd2_mom20', 'd2_vr', 'd2_ddMag'],
+      limitup: ['z2_activity', 'z2_vr', 'z2_maAlign'],
+      emotionRelay: ['er2_maAlign', 'er2_limitUpCount20'],
+    }[key] || [];
     const savedStage1 = sv ? omitRetiredRules(sv.stage1, retiredStage1) : null;
+    const savedStage2 = sv ? omitRetiredRules(sv.stage2, retiredStage2) : null;
+    const stage1 = sv ? mergeList(def.stage1, savedStage1) : cloneList(def.stage1);
+    const stage2 = sv ? mergeList(def.stage2, savedStage2) : cloneList(def.stage2);
+    if (key === 'emotionRelay') {
+      const savedTurnover = (savedStage1 || []).find((rule) => rule.id === 'er1_turnover');
+      const defaultTurnover = def.stage1.find((rule) => rule.id === 'er1_turnover');
+      const mergedTurnover = stage1.find((rule) => rule.id === 'er1_turnover');
+      if (savedTurnover && defaultTurnover && mergedTurnover
+        && savedTurnover.op === 'between' && [40, 45].includes(savedTurnover.value2)) {
+        mergedTurnover.value2 = defaultTurnover.value2;
+      }
+
+      for (const id of ['er2_mom20']) {
+        const savedRule = (savedStage2 || []).find((rule) => rule.id === id);
+        const defaultRule = def.stage2.find((rule) => rule.id === id);
+        const mergedRule = stage2.find((rule) => rule.id === id);
+        if (savedRule && defaultRule && mergedRule
+          && ['>', '>='].includes(savedRule.op)
+          && isNum(savedRule.value) && savedRule.value > defaultRule.value) {
+          mergedRule.op = defaultRule.op;
+          mergedRule.value = defaultRule.value;
+        }
+      }
+      const savedRsi = (savedStage2 || []).find((rule) => rule.id === 'er2_rsi');
+      const defaultRsi = def.stage2.find((rule) => rule.id === 'er2_rsi');
+      const mergedRsi = stage2.find((rule) => rule.id === 'er2_rsi');
+      if (savedRsi && defaultRsi && mergedRsi
+        && savedRsi.op === defaultRsi.op && savedRsi.value === 85) {
+        mergedRsi.value = defaultRsi.value;
+      }
+    }
     cfg.strategies[key] = {
-      stage1: sv ? mergeList(def.stage1, savedStage1) : cloneList(def.stage1),
-      stage2: sv ? mergeList(def.stage2, sv.stage2) : cloneList(def.stage2),
+      stage1,
+      stage2,
     };
   }
 

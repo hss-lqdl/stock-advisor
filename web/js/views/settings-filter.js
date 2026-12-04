@@ -15,7 +15,7 @@ import {
   setRule, removeRule, countRules, clampFieldValue,
 } from '../filters.js';
 
-export const GROUP_LABEL = { snap: '快照字段', factor: 'K线因子', text: '文本字段' };
+export const GROUP_LABEL = { snap: '快照字段', factor: '技术/涨停因子', text: '文本字段' };
 
 /**
  * 小号数字输入框：失焦/回车才提交，避免每敲一个字符就重算。
@@ -331,7 +331,7 @@ export function buildFilterEditorCard(s, ctx) {
     ));
     body.append(listBlock(
       `${stName} · 因子门槛`,
-      '需要日 K 线才能计算的条件（动量、回撤、均线、龙头度等）',
+      '由日 K 线或涨停池数据计算的条件（动量、回撤、封板强度、炸板次数等）',
       () => work.strategies[editKey].stage2,
       (l) => { work.strategies[editKey].stage2 = l; },
       { addable: true },

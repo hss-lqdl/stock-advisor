@@ -7,9 +7,26 @@ import {
   emptyState, errorBox, openSheet, closeSheet, toast, copyText, fmtPct,
 } from '../ui.js';
 import { positionPnl, sellFee } from '../plan.js';
-import { positionsLoadAll, positionAdd, positionUpdate, positionRemove } from '../store.js';
+import {
+  positionsLoadAll, positionAdd, positionUpdate, positionRemove, snapshotLoadAll,
+} from '../store.js';
+import { normalizeStock } from '../universe.js';
 
 const renderVersions = new WeakMap();
+
+/** 按股票名称联想匹配，精确名称与代码优先。 */
+export function findStockMatches(query, catalog) {
+  const term = String(query || '').trim().toLocaleLowerCase();
+  if (!term) return [];
+  return (catalog || [])
+    .filter((stock) => stock.name.toLocaleLowerCase().includes(term) || stock.code === term)
+    .sort((a, b) => {
+      const aExact = a.name.toLocaleLowerCase() === term ? 0 : a.code === term ? 1 : 2;
+      const bExact = b.name.toLocaleLowerCase() === term ? 0 : b.code === term ? 1 : 2;
+      return aExact - bExact || a.name.localeCompare(b.name) || a.code.localeCompare(b.code);
+    })
+    .slice(0, 8);
+}
 
 /** 从计划一键导入持仓 */
 async function importFromPlan(result) {
@@ -34,8 +51,45 @@ async function importFromPlan(result) {
   toast(`已导入 ${n} 只到模拟持仓`);
 }
 
+/** 合并行情快照、当前计划与已有持仓，形成可搜索的股票列表。 */
+function buildStockCatalog(snapshotRows, result, positions) {
+  const stocks = new Map();
+  const add = (source) => {
+    if (!source) return;
+    const code = String(source.code || source.f12 || '').trim();
+    const name = String(source.name || source.f14 || '').trim();
+    if (!code || !name) return;
+    const price = Number.isFinite(source.price) ? source.price : Number(source.f2);
+    const previous = stocks.get(code);
+    stocks.set(code, {
+      code,
+      name,
+      price: Number.isFinite(price) && price > 0
+        ? price
+        : previous && previous.price,
+    });
+  };
+
+  for (const row of snapshotRows || []) {
+    add(row && row.f12 ? normalizeStock(row) : row);
+  }
+  for (const stock of (result && result.scored) || []) add(stock);
+  for (const stock of (result && result.picks) || []) add(stock);
+  for (const item of (result && result.plan && result.plan.items) || []) add(item);
+  for (const board of (result && result.mainlineStocks) || []) {
+    for (const stock of board.stocks || []) add(stock);
+  }
+  for (const position of positions || []) add(position);
+  return [...stocks.values()];
+}
+
 /** 手动新增持仓弹层 */
-function showAddPosition(onDone) {
+async function showAddPosition(ctx, positions) {
+  const snapshotRows = ctx.state && Array.isArray(ctx.state.rows)
+    ? ctx.state.rows
+    : await snapshotLoadAll();
+  const catalog = buildStockCatalog(snapshotRows, ctx.result, positions);
+  const quotes = ctx.quotes || new Map();
   const node = el('div');
   node.append(el('div', { class: 'sheet-title', text: '新增持仓' }));
 
@@ -54,34 +108,115 @@ function showAddPosition(onDone) {
     ]);
   };
 
-  node.append(mk('股票代码', 'code', '如 600519', 'text'));
-  node.append(mk('股票名称', 'name', '如 贵州茅台', 'text'));
-  node.append(mk('买入价', 'cost', '如 11.50', 'number'));
+  node.append(mk('股票名称', 'name', '输入名称，如 贵州茅台'));
+  const suggestions = el('div', { class: 'stock-suggestions', hidden: true });
+  node.append(suggestions);
+  const matchStatus = el('div', {
+    class: 'stock-match-status',
+    text: '输入股票名称，选择匹配结果后自动关联代码。',
+  });
+  node.append(matchStatus);
+
+  node.append(mk('买入价（默认现价，可修改）', 'cost', '如 11.50', 'number'));
   node.append(mk('股数', 'shares', '如 500', 'number'));
   node.append(mk('止损价（可空）', 'stop', '如 10.93', 'number'));
   node.append(mk('止盈价（可空）', 'tp1', '如 12.19', 'number'));
+
+  let selectedStock = null;
+  let costWasEdited = false;
+  const setSelectedStock = (stock) => {
+    selectedStock = stock;
+    fields.name.value = stock.name;
+    suggestions.hidden = true;
+    const quote = quotes.get(stock.code);
+    const quotePrice = quote && Number.isFinite(quote.f2) && quote.f2 > 0
+      ? quote.f2
+      : stock.price;
+    if (!costWasEdited && Number.isFinite(quotePrice) && quotePrice > 0) {
+      fields.cost.value = quotePrice.toFixed(2);
+    }
+    matchStatus.className = 'stock-match-status is-linked';
+    matchStatus.textContent = `${stock.name} · ${stock.code}` +
+      (Number.isFinite(quotePrice) && quotePrice > 0
+        ? ` · 现价参考 ${quotePrice.toFixed(2)}`
+        : ' · 暂无行情，买入价请手动填写');
+  };
+  const renderMatches = () => {
+    selectedStock = null;
+    suggestions.innerHTML = '';
+    const query = fields.name.value.trim();
+    const matches = findStockMatches(query, catalog);
+    const exact = matches.filter((stock) => stock.name === query);
+    if (exact.length === 1) {
+      setSelectedStock(exact[0]);
+      return;
+    }
+    if (!query) {
+      suggestions.hidden = true;
+      matchStatus.className = 'stock-match-status';
+      matchStatus.textContent = '输入股票名称，选择匹配结果后自动关联代码。';
+      return;
+    }
+    if (!matches.length) {
+      suggestions.hidden = true;
+      matchStatus.className = 'stock-match-status';
+      matchStatus.textContent = '没有匹配股票；请检查名称或先刷新行情快照。';
+      return;
+    }
+    suggestions.hidden = false;
+    matchStatus.className = 'stock-match-status';
+    matchStatus.textContent = '请选择对应股票；名称相同的股票会同时列出代码。';
+    for (const stock of matches) {
+      const quote = quotes.get(stock.code);
+      const price = quote && Number.isFinite(quote.f2) && quote.f2 > 0
+        ? quote.f2
+        : stock.price;
+      suggestions.append(el('button', {
+        class: 'stock-suggestion',
+        type: 'button',
+        onclick: () => setSelectedStock(stock),
+      }, [
+        el('span', { class: 'stock-suggestion-name', text: stock.name }),
+        el('span', {
+          class: 'stock-suggestion-meta',
+          text: `${stock.code}${Number.isFinite(price) && price > 0 ? ` · ${price.toFixed(2)}` : ''}`,
+        }),
+      ]));
+    }
+  };
+  fields.name.addEventListener('input', renderMatches);
+  fields.name.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const matches = findStockMatches(fields.name.value, catalog);
+    const exact = matches.filter((stock) => stock.name === fields.name.value.trim());
+    if (exact.length === 1) setSelectedStock(exact[0]);
+    else if (matches.length === 1) setSelectedStock(matches[0]);
+  });
+  fields.cost.addEventListener('input', () => { costWasEdited = true; });
 
   node.append(el('div', { class: 'pick-actions mt14' }, [
     el('button', {
       class: 'btn btn-primary btn-sm',
       text: '保存',
       onclick: async () => {
-        const code = fields.code.value.trim();
-        const name = fields.name.value.trim();
+        if (!selectedStock) { toast('请先输入并选择匹配的股票名称'); return; }
         const cost = parseFloat(fields.cost.value);
         const shares = parseInt(fields.shares.value, 10);
-        if (!code || !name) { toast('请填写代码与名称'); return; }
         if (!(cost > 0) || !(shares > 0)) { toast('请填写正确的买入价与股数'); return; }
-        await positionAdd({
-          code, name, cost, shares,
+        const id = await positionAdd({
+          code: selectedStock.code,
+          name: selectedStock.name,
+          cost, shares,
           stop: parseFloat(fields.stop.value) || null,
           tp1: parseFloat(fields.tp1.value) || null,
           date: new Date().toISOString().slice(0, 10),
           source: 'manual',
         });
+        if (id == null) { toast('保存失败，请检查本地持仓存储后重试'); return; }
         closeSheet();
         toast('已添加');
-        if (onDone) onDone();
+        if (ctx.onChanged) ctx.onChanged();
       },
     }),
     el('button', {
@@ -97,6 +232,10 @@ function showAddPosition(onDone) {
 /** 单条持仓卡 */
 function positionCard(pos, price, onChanged) {
   const pnl = positionPnl(pos, price);
+  const cost = Number(pos.cost);
+  const shares = Number(pos.shares);
+  const costText = Number.isFinite(cost) && cost > 0 ? cost.toFixed(2) : '--';
+  const sharesText = Number.isFinite(shares) && shares > 0 ? fmtInt(shares) : '--';
   const card = el('div', { class: 'card position-card' });
 
   card.append(el('div', { class: 'row-between' }, [
@@ -105,7 +244,7 @@ function positionCard(pos, price, onChanged) {
         el('span', { class: 'nm', style: { fontSize: '15px' }, text: pos.name }),
         el('span', { class: 'cd', text: pos.code }),
       ]),
-      el('div', { class: 'dim tiny mt6', text: `成本 ${pos.cost.toFixed(2)} × ${pos.shares} 股` }),
+      el('div', { class: 'dim tiny mt6', text: `成本 ${costText} × ${sharesText} 股` }),
     ]),
     el('div', { style: { textAlign: 'right' } }, [
       el('div', {
@@ -194,7 +333,9 @@ export async function renderPositions(root, ctx) {
   const quotes = ctx.quotes || new Map();
   const priceOf = (code) => {
     const q = quotes.get(String(code));
-    return q && isFinite(q.f2) ? q.f2 : null;
+    if (!q) return null;
+    const price = Number(q.f2);
+    return Number.isFinite(price) && price > 0 ? price : null;
   };
 
   // 顶部操作
@@ -209,7 +350,11 @@ export async function renderPositions(root, ctx) {
   btnWrap.append(el('button', {
     class: 'btn btn-primary btn-sm',
     text: '+ 新增',
-    onclick: () => showAddPosition(ctx.onChanged),
+    onclick: () => {
+      showAddPosition(ctx, positions).catch((error) => {
+        toast('股票列表加载失败：' + (error && error.message ? error.message : String(error)));
+      });
+    },
   }));
   if (ctx.result && ctx.result.plan && ctx.result.plan.items.length) {
     btnWrap.append(el('button', {
@@ -232,13 +377,19 @@ export async function renderPositions(root, ctx) {
     // 汇总
     let totalCost = 0;
     let totalValue = 0;
+    let hasAllQuotes = true;
     for (const p of positions) {
       totalCost += p.cost * p.shares;
       const price = priceOf(p.code);
-      totalValue += (price != null ? price : p.cost) * p.shares;
+      if (price === null) {
+        hasAllQuotes = false;
+        continue;
+      }
+      totalValue += price * p.shares;
     }
-    const totalPnl = totalValue - totalCost;
-    const totalPnlPct = totalCost > 0 ? (totalPnl / totalCost) * 100 : 0;
+    const totalPnl = hasAllQuotes ? totalValue - totalCost : null;
+    const totalPnlPct = totalPnl !== null && totalCost > 0 ? (totalPnl / totalCost) * 100 : null;
+    const pnlClass = totalPnl === null ? 'flat' : totalPnl >= 0 ? 'up' : 'down';
 
     const summary = el('div', { class: 'card positions-summary' });
     summary.append(el('div', { class: 'stats' }, [
@@ -248,15 +399,15 @@ export async function renderPositions(root, ctx) {
       ]),
       el('div', { class: 'stat' }, [
         el('div', { class: 'k', text: '总市值' }),
-        el('div', { class: 'v small', text: fmtInt(totalValue) }),
+        el('div', { class: 'v small', text: hasAllQuotes ? fmtInt(totalValue) : '--' }),
       ]),
       el('div', { class: 'stat' }, [
         el('div', { class: 'k', text: '浮动盈亏' }),
-        el('div', { class: 'v small ' + (totalPnl >= 0 ? 'up' : 'down'), text: (totalPnl >= 0 ? '+' : '') + fmtInt(totalPnl) }),
+        el('div', { class: 'v small ' + pnlClass, text: totalPnl === null ? '--' : (totalPnl >= 0 ? '+' : '') + fmtInt(totalPnl) }),
       ]),
       el('div', { class: 'stat' }, [
         el('div', { class: 'k', text: '盈亏比例' }),
-        el('div', { class: 'v small ' + (totalPnl >= 0 ? 'up' : 'down'), text: fmtPctRaw(totalPnlPct) }),
+        el('div', { class: 'v small ' + pnlClass, text: totalPnlPct === null ? '--' : fmtPctRaw(totalPnlPct) }),
       ]),
     ]));
     root.append(summary);

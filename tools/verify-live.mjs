@@ -1,55 +1,86 @@
-// 线上静态验收：确认 GitHub Pages 上的产物与 v1.4.0 一致
-const BASE = process.argv[2] || 'https://hss-lqdl.github.io/stock-advisor/';
-const bust = (u) => u + (u.includes('?') ? '&' : '?') + 't=' + Date.now();
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const FILES = [
-  'index.html', 'manifest.webmanifest', 'sw.js', '.nojekyll',
-  'style.css',
-  'js/main.js', 'js/api.js', 'js/store.js', 'js/universe.js', 'js/mainline.js',
-  'js/market.js', 'js/indicators.js', 'js/strategy.js', 'js/plan.js',
-  'js/backtest.js', 'js/charts.js', 'js/ui.js', 'js/engine.js',
-  'js/views/today.js', 'js/views/mainline.js', 'js/views/picks.js',
-  'js/views/positions.js', 'js/views/settings.js',
-  'icons/icon-192.png', 'icons/icon-512.png',
-  'icons/maskable-512.png', 'icons/icon-1024.png',
-];
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WEB = path.join(ROOT, 'web');
+const BASE = new URL(process.argv[2] || 'https://hss-lqdl.github.io/stock-advisor/');
+if (!BASE.pathname.endsWith('/')) BASE.pathname += '/';
 
-let bad = 0;
-for (const f of FILES) {
+const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const localSw = fs.readFileSync(path.join(WEB, 'sw.js'), 'utf8');
+const localVersion = (localSw.match(/^\s*const VERSION = ['"]v([^'"]+)['"];/m) || [])[1];
+const precache = localSw.match(/const PRECACHE = \[([\s\S]*?)\];/);
+
+if (!localVersion || localVersion !== packageJson.version) {
+  console.error(`本地版本不一致：package.json=${packageJson.version}，sw.js=${localVersion || '未找到'}`);
+  process.exit(1);
+}
+if (!precache) {
+  console.error('本地 web/sw.js 没有 PRECACHE 清单');
+  process.exit(1);
+}
+
+const resources = [];
+for (const match of precache[1].matchAll(/['"]\.\/([^'"]*)['"]/g)) {
+  const file = match[1] || '.';
+  if (!resources.some((item) => item.file === file)) resources.push({ file, url: new URL(file, BASE) });
+}
+
+let failures = 0;
+const bust = (url) => {
+  const request = new URL(url);
+  request.searchParams.set('t', String(Date.now()));
+  return request;
+};
+
+console.log(`线上静态验收：${BASE.href}`);
+console.log(`本地目标版本：v${packageJson.version}，检查 ${resources.length} 个预缓存资源`);
+
+for (const resource of resources) {
   try {
-    const r = await fetch(bust(BASE + f));
-    const buf = new Uint8Array(await r.arrayBuffer());
-    const okHttp = r.status === 200;
-    const okSize = f === '.nojekyll' ? buf.length === 0 : buf.length > 0;
-    if (!okHttp || !okSize) bad++;
+    const response = await fetch(bust(resource.url));
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const okHttp = response.status === 200;
+    const okSize = resource.file === '.nojekyll' ? bytes.length === 0 : bytes.length > 0;
+    if (!okHttp || !okSize) failures += 1;
     console.log(
-      (okHttp && okSize ? 'OK  ' : 'FAIL') +
-      ` ${f.padEnd(26)} HTTP ${r.status}  ${buf.length} B`
+      `${okHttp && okSize ? 'OK  ' : 'FAIL'} ${resource.file.padEnd(30)} ` +
+      `HTTP ${response.status}  ${bytes.length} B`
     );
-  } catch (e) {
-    bad++;
-    console.log(`FAIL ${f.padEnd(26)} ${e.message}`);
+  } catch (error) {
+    failures += 1;
+    console.log(`FAIL ${resource.file.padEnd(30)} ${error.message}`);
   }
 }
 
-// 关键内容核对
-const sw = await (await fetch(bust(BASE + 'sw.js'))).text();
-const swVer = (sw.match(/VERSION\s*=\s*'([^']+)'/) || [])[1] || '(未找到)';
-console.log(`\nsw.js VERSION = ${swVer}`);
-const precache = (sw.match(/PRECACHE|CORE_ASSETS/) ? 'yes' : 'no');
-console.log(`sw.js 含预缓存清单: ${precache}`);
+const swResponse = await fetch(bust(new URL('sw.js', BASE)));
+const remoteSw = await swResponse.text();
+const remoteVersion = (remoteSw.match(/^\s*const VERSION = ['"]v([^'"]+)['"];/m) || [])[1] || '';
+if (!swResponse.ok || remoteVersion !== packageJson.version) failures += 1;
+console.log(`远端 sw.js VERSION = ${remoteVersion || '(未找到)'}`);
+console.log(`版本与本地一致: ${swResponse.ok && remoteVersion === packageJson.version ? 'yes' : 'no'}`);
 
-const strat = await (await fetch(bust(BASE + 'js/strategy.js'))).text();
-console.log(`strategy.js 含 dragon 策略: ${strat.includes('dragon')}`);
-console.log(`strategy.js 含 computeLeader: ${strat.includes('computeLeader')}`);
-console.log(`strategy.js 含 STRATEGY_FILTERS: ${strat.includes('STRATEGY_FILTERS')}`);
+const indexResponse = await fetch(bust(new URL('index.html', BASE)));
+const indexHtml = await indexResponse.text();
+const absoluteRefs = (indexHtml.match(/(?:src|href)="\//g) || []).length;
+if (!indexResponse.ok || absoluteRefs !== 0) failures += 1;
+console.log(`index.html 绝对路径引用数（应为 0）: ${absoluteRefs}`);
 
-const idx = await (await fetch(bust(BASE + 'index.html'))).text();
-const absRefs = (idx.match(/(?:src|href)="\//g) || []).length;
-console.log(`index.html 绝对路径引用数（应为 0）: ${absRefs}`);
+try {
+  const manifestResponse = await fetch(bust(new URL('manifest.webmanifest', BASE)));
+  const manifest = JSON.parse(await manifestResponse.text());
+  if (!manifestResponse.ok || !manifest.start_url || !manifest.scope || !manifest.icons?.length) {
+    failures += 1;
+  }
+  console.log(
+    `manifest start_url=${manifest.start_url} scope=${manifest.scope} ` +
+    `display=${manifest.display} icons=${(manifest.icons || []).length}`
+  );
+} catch (error) {
+  failures += 1;
+  console.log(`manifest 校验失败：${error.message}`);
+}
 
-const man = JSON.parse(await (await fetch(bust(BASE + 'manifest.webmanifest'))).text());
-console.log(`manifest start_url=${man.start_url} scope=${man.scope} display=${man.display} icons=${(man.icons || []).length}`);
-
-console.log(`\n结论: ${bad === 0 && absRefs === 0 ? '静态验收通过' : `有 ${bad} 个资源异常`}`);
-process.exit(bad === 0 && absRefs === 0 ? 0 : 1);
+console.log(`\n结论: ${failures === 0 ? '静态验收通过' : `有 ${failures} 项异常`}`);
+process.exit(failures === 0 ? 0 : 1);

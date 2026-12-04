@@ -35,16 +35,17 @@ function setupCanvas(canvas, cssW, cssH) {
  */
 export function drawKline(canvas, kl, opt = {}) {
   if (!canvas || !kl || !kl.n) return;
-  const bars = Math.min(opt.bars || 60, kl.n);
+  const bars = Math.min(Math.max(1, Math.floor(opt.bars || 60)), kl.n);
   const cssW = canvas.parentElement ? canvas.parentElement.clientWidth : 340;
   const cssH = opt.height || 200;
-  const ctx = setupCanvas(canvas, cssW, cssH);
-
   const padL = 4;
   const padR = 46;
   const padT = 8;
+  const dateH = 16;
   const volH = Math.round(cssH * 0.24);
-  const priceH = cssH - padT - volH - 6;
+  const priceH = cssH - padT - volH - dateH - 6;
+  if (cssW <= padL + padR || priceH <= 0) return;
+  const ctx = setupCanvas(canvas, cssW, cssH);
 
   const start = kl.n - bars;
   let hi = -Infinity;
@@ -52,6 +53,18 @@ export function drawKline(canvas, kl, opt = {}) {
   for (let i = start; i < kl.n; i++) {
     if (kl.high[i] > hi) hi = kl.high[i];
     if (kl.low[i] < lo) lo = kl.low[i];
+  }
+  for (const period of [5, 20]) {
+    for (let i = start; i < kl.n; i++) {
+      if (i < period - 1) continue;
+      let sum = 0;
+      for (let k = i - period + 1; k <= i; k++) sum += kl.close[k];
+      const average = sum / period;
+      if (isFinite(average)) {
+        hi = Math.max(hi, average);
+        lo = Math.min(lo, average);
+      }
+    }
   }
   if (!isFinite(hi) || !isFinite(lo) || hi <= lo) return;
   const range = hi - lo;
@@ -134,7 +147,7 @@ export function drawKline(canvas, kl, opt = {}) {
   // 成交量
   let vmax = 0;
   for (let i = start; i < kl.n; i++) if (kl.vol[i] > vmax) vmax = kl.vol[i];
-  const volTop = cssH - volH;
+  const volTop = cssH - volH - dateH;
   if (vmax > 0) {
     for (let i = 0; i < bars; i++) {
       const idx = start + i;
@@ -144,6 +157,26 @@ export function drawKline(canvas, kl, opt = {}) {
       ctx.fillStyle = isUp ? 'rgba(239,68,68,0.55)' : 'rgba(34,197,94,0.55)';
       ctx.fillRect(x - bodyW / 2, volTop + (volH - 4 - vh) + 2, bodyW, vh);
     }
+  }
+
+  // 日期刻度用于核对当前图表实际覆盖的时间范围。
+  const dateIndices = bars === 1
+    ? [start]
+    : bars === 2
+      ? [start, kl.n - 1]
+      : [start, start + Math.floor((bars - 1) / 2), kl.n - 1];
+  const dateXs = dateIndices.map((idx) => padL + step * (idx - start) + step / 2);
+  const dateAlignments = bars === 1
+    ? ['center']
+    : bars === 2
+      ? ['left', 'right']
+      : ['left', 'center', 'right'];
+  ctx.font = '9px -apple-system, system-ui, sans-serif';
+  ctx.fillStyle = CSS.text;
+  ctx.textBaseline = 'bottom';
+  for (let i = 0; i < dateIndices.length; i++) {
+    ctx.textAlign = dateAlignments[i];
+    ctx.fillText(String(kl.dates[dateIndices[i]] || '').slice(5, 10), dateXs[i], cssH - 2);
   }
 
   // 图例

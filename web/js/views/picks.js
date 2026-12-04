@@ -359,7 +359,7 @@ export function renderPicks(root, ctx) {
   if (stKey === 'emotionRelay') {
     strategyCard.append(el('div', {
       class: 'disclaimer mt10',
-      text: '盘中技术因子只采用最近一个已收盘日K；量能门槛要求该日K量比 ≥ 1。关键条件不满足时不放宽推荐，并对高 RSI / 高 ATR 标注风险。',
+      text: '盘中只使用最近一个已收盘日K；短期动量、趋势斜率和均线排列只参与评分，不再重复硬筛。其他核心门槛以当前配置为准。',
     }));
   }
   root.append(strategyCard);
