@@ -17,6 +17,19 @@ import {
 // 以下判定统一由 filters.js 提供，这里原样转出，保持既有 import 路径可用
 export { limitPct, isST, isSuspended, marketOf };
 
+function turnoverRate(row) {
+  const reported = row.f8;
+  if (typeof reported === 'number' && isFinite(reported) && reported > 0) return reported;
+
+  const amount = row.f6;
+  const floatCap = row.f21;
+  if (typeof amount === 'number' && isFinite(amount) && amount >= 0
+    && typeof floatCap === 'number' && isFinite(floatCap) && floatCap > 0) {
+    return amount / floatCap * 100;
+  }
+  return typeof reported === 'number' && isFinite(reported) ? reported : NaN;
+}
+
 /** 一行快照 → 标准化的股票对象 */
 export function normalizeStock(row) {
   const code = String(row.f12 || '');
@@ -27,7 +40,7 @@ export function normalizeStock(row) {
     chgPct: typeof row.f3 === 'number' ? row.f3 : NaN,
     vol: typeof row.f5 === 'number' ? row.f5 : NaN,      // 手
     amount: typeof row.f6 === 'number' ? row.f6 : NaN,    // 元
-    turnover: typeof row.f8 === 'number' ? row.f8 : NaN,  // %
+    turnover: turnoverRate(row),                       // %；异常时按成交额 / 流通市值估算
     pe: typeof row.f9 === 'number' ? row.f9 : NaN,
     volRatio: typeof row.f10 === 'number' ? row.f10 : NaN,
     high: typeof row.f15 === 'number' ? row.f15 : NaN,

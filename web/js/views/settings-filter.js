@@ -242,10 +242,17 @@ export function buildFilterEditorCard(s, ctx) {
     const bar = el('div', { class: 'rule-bar' });
     const reset = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: '恢复默认' });
     reset.addEventListener('click', async () => {
+      const scrollY = window.scrollY;
       await settingsSave({ filterConfig: null, excludeChiNext: true });
+      const defaults = resolveFilterConfig(null, { excludeChiNext: true });
+      work.base = defaults.base;
+      work.mainline = defaults.mainline;
+      work.strategies = defaults.strategies;
+      draw();
+      window.scrollTo(0, scrollY);
       toast('过滤条件已恢复默认');
-      if (ctx.onAnalyze) ctx.onAnalyze();
-      else if (ctx.onReload) ctx.onReload();
+      if (ctx.onAnalyze) await ctx.onAnalyze();
+      else if (ctx.onReload) await ctx.onReload();
     });
     const editSel = el('select', { class: 'select select-sm', 'aria-label': '要编辑哪个策略的过滤条件' });
     for (const [k, v] of Object.entries(STRATEGIES)) {
@@ -259,6 +266,7 @@ export function buildFilterEditorCard(s, ctx) {
     body.append(el('div', {
       class: 'dim tiny mt10',
       text: '每一道过滤条件都可以单独关闭或改阈值；六个策略各自拥有独立的专属门槛。'
+        + '基础换手率下限默认关闭，盘中数据会随时段变化；策略专属门槛仍生效。'
         + '默认条件不能删除（只能关闭），自定义条件可以随时删除。改动即时生效。',
     }));
 

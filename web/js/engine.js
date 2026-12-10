@@ -3,14 +3,14 @@
    ============================================================ */
 
 import {
-  fetchSnapshot, fetchBoards, fetchIndexKline, fetchLimitPool,
+  fetchSnapshot, fetchBoards, fetchBoardConstituents, fetchIndexKline, fetchLimitPool,
   fetchQuotes, fetchKlines, ymd, klineQuality, F_SNAP_LITE,
 } from './api.js';
 import {
   buildUniverse, normalizeStock, poolToMap, limitPrices, cloneStats,
 } from './universe.js';
 import {
-  analyzeMainline, annotatePool, mainlineTrend, topBoardConstituents,
+  analyzeMainline, annotatePool, mainlineTrend, topBoardConstituents, rankBoardConstituents,
 } from './mainline.js';
 import { resolveFilterConfig, serializeConfig, setRule } from './filters.js';
 import { analyzeMarket, levelByScore } from './market.js';
@@ -113,8 +113,16 @@ export async function loadAll(opt = {}) {
     onPage: (done, total) => {
       onProgress({
         phase: 'snapshot',
-        pct: 2 + (done / total) * 38,
+        pct: 2 + (done / total) * 36,
         text: `拉取全市场行情 ${done}/${total} 页`,
+      });
+    },
+    onQuoteProgress: (done, total, round, maxRounds) => {
+      const progress = ((round - 1) + done / total) / maxRounds;
+      onProgress({
+        phase: 'snapshot-quotes',
+        pct: 38 + progress * 2,
+        text: `校准生产行情（第 ${round}/${maxRounds} 轮）${done}/${total} 批`,
       });
     },
   });
@@ -145,7 +153,18 @@ export async function loadAll(opt = {}) {
   // 5. 主线（门槛可配置：TopN / 退潮剔除 / 是否启用）
   const ml = analyzeMainline(boards, filterConfig.mainline);
   const { qualified, stats: mlStats } = annotatePool(pool, ml);
-  const mainlineStocks = topBoardConstituents(rows.map(normalizeStock), ml);
+  const snapshotStocks = rows.map(normalizeStock);
+  const snapshotMembers = topBoardConstituents(snapshotStocks, ml);
+  const mainlineStocks = await Promise.all(ml.top.slice(0, 6).map(async (board, index) => {
+    try {
+      const members = await fetchBoardConstituents(board.f12);
+      if (!members.length) throw new Error(`板块 ${board.name} 成分股为空`);
+      return rankBoardConstituents(board, members.map(normalizeStock));
+    } catch (error) {
+      console.warn(`无法获取板块「${board.name}」成分股，使用全市场快照匹配回退`, error);
+      return snapshotMembers[index] || { name: board.name, stocks: [] };
+    }
+  }));
   onProgress({
     phase: 'mainline', pct: 70,
     text: `主线 ${ml.top.length} 个，过门槛 ${qualified.length} 只`,
@@ -468,6 +487,7 @@ export function analyze(state, opt = {}) {
     market,
     level,
     ml,
+    mainlineStocks: state.mainlineStocks || [],
     mlStats,
     poolStats,
     universeSize: state.pool.length,

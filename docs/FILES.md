@@ -106,7 +106,8 @@ and `.server_url` are local/ignored artifacts; they are not release files.
 npm start                 # 启动本地服务器
 npm test                  # 离线自测
 npm run test:live         # 联网自测
-npm run test:e2e          # 浏览器 E2E
+npm run test:e2e          # 固定行情样本的浏览器 E2E（不依赖外网）
+npm run test:e2e:live     # 真实行情联网浏览器 E2E
 npm run release:check     # 离线自测 + 发布文件检查
 npm run publish           # 执行 GitHub Pages 发布流程
 ```

@@ -252,15 +252,26 @@ export function topBoardConstituents(stocks, ml) {
     }
   }
 
-  return boards.map((board) => {
-    const constituents = [...members.get(board.name).values()];
-    constituents.sort((a, b) => {
-      const amountA = Number.isFinite(a.amount) ? a.amount : -Infinity;
-      const amountB = Number.isFinite(b.amount) ? b.amount : -Infinity;
-      return amountB - amountA || a.code.localeCompare(b.code);
-    });
-    return { name: board.name, stocks: constituents.slice(0, 5) };
+  return boards.map((board) => rankBoardConstituents(board, [...members.get(board.name).values()]));
+}
+
+/** 对已确认属于某板块的股票按成交额排序并保留前五名。 */
+export function rankBoardConstituents(board, stocks) {
+  const constituents = (stocks || [])
+    .filter((stock) => stock && stock.code && stock.name)
+    .map((stock) => ({
+      code: String(stock.code),
+      name: String(stock.name),
+      price: stock.price,
+      chgPct: stock.chgPct,
+      amount: stock.amount,
+    }));
+  constituents.sort((a, b) => {
+    const amountA = Number.isFinite(a.amount) ? a.amount : -Infinity;
+    const amountB = Number.isFinite(b.amount) ? b.amount : -Infinity;
+    return amountB - amountA || a.code.localeCompare(b.code);
   });
+  return { name: board.name, stocks: constituents.slice(0, 5) };
 }
 
 /**

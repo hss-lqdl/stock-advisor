@@ -27,6 +27,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(__dirname, 'web');
 const APP_TITLE = 'A股每日买入计划';
 const DEFAULT_PORT = 8765;
+const EASTMONEY_HOSTS = new Set([
+  'push2test.eastmoney.com',
+  'push2.eastmoney.com',
+  '8.push2.eastmoney.com',
+  '1.push2.eastmoney.com',
+  '2.push2.eastmoney.com',
+  '4.push2.eastmoney.com',
+  '5.push2.eastmoney.com',
+  'push2his.eastmoney.com',
+  '3.push2his.eastmoney.com',
+  '6.push2his.eastmoney.com',
+  '1.push2his.eastmoney.com',
+  'push2ex.eastmoney.com',
+]);
 
 /* ---------------- MIME ---------------- */
 
@@ -208,6 +222,55 @@ function safeJoin(root, reqPath) {
   return resolved;
 }
 
+async function proxyEastmoney(reqUrl, res) {
+  let target;
+  try {
+    const requestUrl = new URL(reqUrl, 'http://localhost');
+    target = new URL(requestUrl.searchParams.get('url') || '');
+  } catch (error) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Invalid Eastmoney URL' }));
+    return;
+  }
+
+  if (target.protocol !== 'https:' ||
+      !EASTMONEY_HOSTS.has(target.hostname) ||
+      (target.port && target.port !== '443') ||
+      target.username ||
+      target.password ||
+      !target.pathname.startsWith('/api/qt/')) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Eastmoney endpoint is not allowed' }));
+    return;
+  }
+
+  try {
+    const upstream = await fetch(target.href, {
+      signal: AbortSignal.timeout(12000),
+      redirect: 'error',
+      headers: { Accept: 'application/json, text/plain, */*' },
+    });
+    const body = Buffer.from(await upstream.arrayBuffer());
+    if (body.length > 8 * 1024 * 1024) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Eastmoney response is too large' }));
+      return;
+    }
+
+    res.writeHead(upstream.status, {
+      'Content-Type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
+      'Content-Length': String(body.length),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(body);
+  } catch (error) {
+    console.error('[行情转发失败]', target.hostname, error.message);
+    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Eastmoney request failed' }));
+  }
+}
+
 function createServer() {
   return http.createServer(async (req, res) => {
     const url = req.url || '/';
@@ -217,6 +280,16 @@ function createServer() {
     if (pathname === '/__ping') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('ok');
+      return;
+    }
+
+    if (pathname === '/__api/eastmoney') {
+      if (req.method !== 'GET') {
+        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET' });
+        res.end('Method Not Allowed');
+        return;
+      }
+      await proxyEastmoney(url, res);
       return;
     }
 

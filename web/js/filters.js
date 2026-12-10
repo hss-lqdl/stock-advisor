@@ -25,7 +25,7 @@
    ============================================================ */
 
 /** 配置结构版本号：将来字段含义变更时用于迁移 */
-export const FILTER_CONFIG_VERSION = 1;
+export const FILTER_CONFIG_VERSION = 2;
 
 const isNum = (v) => typeof v === 'number' && isFinite(v);
 
@@ -221,7 +221,7 @@ export const BASE_RULE_DEFAULTS = [
   { id: 'st', on: true, kind: 'special', special: 'st' },
   { id: 'priceMin', on: true, kind: 'field', field: 'price', op: '>', value: 2, strict: true },
   { id: 'marketCap', on: true, kind: 'field', field: 'mktCap', op: 'between', value: 20, value2: 800 },
-  { id: 'turnoverMin', on: true, kind: 'field', field: 'turnover', op: '>=', value: 0.5 },
+  { id: 'turnoverMin', on: false, kind: 'field', field: 'turnover', op: '>=', value: 0.5 },
   { id: 'limitUp', on: true, kind: 'special', special: 'limitUp' },
   { id: 'limitDown', on: true, kind: 'special', special: 'limitDown' },
   { id: 'chiNext', on: true, kind: 'special', special: 'chiNext' },
@@ -570,7 +570,16 @@ export function serializeConfig(cfg) {
  */
 export function resolveFilterConfig(saved, legacy = {}) {
   const savedOk = saved && typeof saved === 'object';
-  const savedBase = savedOk ? omitRetiredRules(saved.base, ['amountMin']) : null;
+  const rawSavedBase = savedOk ? omitRetiredRules(saved.base, ['amountMin']) : null;
+  const savedBase = Array.isArray(rawSavedBase)
+    ? rawSavedBase.map((rule) => {
+      if (!rule) return rule;
+      const oldDefaultTurnover = (Number(saved.v) || 0) < FILTER_CONFIG_VERSION
+        && rule.id === 'turnoverMin' && rule.field === 'turnover'
+        && rule.op === '>=' && rule.value === 0.5;
+      return oldDefaultTurnover ? { ...rule, on: false } : rule;
+    })
+    : rawSavedBase;
   const cfg = {
     v: FILTER_CONFIG_VERSION,
     base: savedOk ? mergeList(BASE_RULE_DEFAULTS, savedBase) : cloneList(BASE_RULE_DEFAULTS),

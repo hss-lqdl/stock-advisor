@@ -133,7 +133,7 @@ async function testUniverse() {
     mk('600006', '涨停股', 22, 10),                          // 涨停 → 剔除
     mk('600007', '跌停股', 18, -10),                         // 跌停 → 剔除
     mk('600008', '低成交额', 20, 2, { amount: 5e7 }),        // 5000 万 → 剔除
-    mk('600009', '低换手', 20, 2, { turnover: 0.1 }),        // 0.1% → 剔除
+    mk('600009', '低换手', 20, 2, { turnover: 0.1 }),        // 低换手由策略门槛决定
     mk('600010', '低价股', 1.5, 2),                          // 1.5 元 → 剔除
     mk('300011', '创业板正常', 30, 3),                       // 应保留
     { f12: '600012', f14: '停牌股', f2: '-' },               // 停牌 → 剔除
@@ -154,19 +154,19 @@ async function testUniverse() {
   ok(!codes.includes('600006'), '剔除：当日涨停');
   ok(!codes.includes('600007'), '剔除：当日跌停');
   ok(codes.includes('600008'), '基础过滤保留成交额 5000 万股票');
-  ok(!codes.includes('600009'), '剔除：换手率 0.1% < 0.5%');
+  ok(codes.includes('600009'), '默认基础池不因盘中换手率低而提前剔除');
   ok(!codes.includes('600010'), '剔除：价格 1.5 元 ≤ 2 元');
   ok(!codes.includes('300011'), '剔除：创业板（默认排除）');
   ok(!codes.includes('600012'), '剔除：停牌');
   ok(!codes.includes('600013'), '剔除：一字板');
 
-  ok(pool.length === 3, '合成数据最终池保留低成交额股票', '实际 ' + pool.length);
+  ok(pool.length === 4, '合成数据最终池保留低成交额与低换手股票', '实际 ' + pool.length);
 
   // 关闭排除开关后，创业板 300011 应被保留
   const r2 = U.buildUniverse(rows, { capital: 50000, maxPicks: 5, excludeChiNext: false });
   const codes2 = r2.pool.map((s) => s.code);
   ok(codes2.includes('300011'), '保留：创业板（关闭排除开关时）');
-  ok(r2.pool.length === 4, '关闭排除开关最终池应为 4 只', '实际 ' + r2.pool.length);
+  ok(r2.pool.length === 5, '关闭排除开关最终池应为 5 只', '实际 ' + r2.pool.length);
 
   // 过滤统计
   ok(Array.isArray(stats.steps) && stats.steps.length >= 9, '过滤统计步骤 ≥ 9 道');
@@ -177,6 +177,10 @@ async function testUniverse() {
   near(stats.input, rows.length, 0, '统计器记录输入行数');
   const { budgetPerStock } = U.buildUniverse(rows, { capital: 50000, maxPicks: 5 });
   eq(budgetPerStock, 8000, '5 万本金 / 80% 仓位 / 5 只 → 单只 8000 元');
+  eq(U.normalizeStock({ f12: '600015', f14: '零换手', f6: 5e7, f8: 0, f21: 1e10 }).turnover,
+    0.5, '接口换手率为 0 时按成交额 / 流通市值估算为 0.5%');
+  eq(U.normalizeStock({ f12: '600016', f14: '正常换手', f6: 5e7, f8: 1.2, f21: 1e10 }).turnover,
+    1.2, '有效接口换手率优先于估算值');
 
   // 池子 Map
   const m = U.poolToMap(pool);
@@ -195,7 +199,7 @@ async function testFilters() {
   describe('filters.js · 可配置过滤条件');
 
   /* ---------- 字段注册表 ---------- */
-  eq(F.FILTER_CONFIG_VERSION, 1, '配置版本号为 1');
+  eq(F.FILTER_CONFIG_VERSION, 2, '配置版本号为 2');
   ok(F.FILTER_FIELDS.price && F.FILTER_FIELDS.price.unit === '元', '字段表含 价格(元)');
   eq(F.FILTER_FIELDS.amount.scale, 1e-8, '成交额换算系数 1e-8（元 → 亿）');
   eq(F.FILTER_FIELDS.mom20.scale, 100, '动量换算系数 100（小数 → %）');
@@ -275,16 +279,16 @@ async function testFilters() {
 
   /* ---------- setRule / removeRule / 合并语义 ---------- */
   const base = F.resolveFilterConfig(null, {}).base;
-  const turnedOff = F.setRule(base, 'turnoverMin', { on: false });
-  ok(turnedOff !== base, 'setRule 返回新数组（不原地修改）');
-  ok(base.find((r) => r.id === 'turnoverMin').on !== false, 'setRule 不影响原数组');
-  ok(turnedOff.find((r) => r.id === 'turnoverMin').on === false, 'setRule 正确写入 on:false');
-  eq(F.removeRule(turnedOff, 'turnoverMin').length, base.length - 1,
+  const turnedOn = F.setRule(base, 'turnoverMin', { on: true });
+  ok(turnedOn !== base, 'setRule 返回新数组（不原地修改）');
+  ok(base.find((r) => r.id === 'turnoverMin').on === false, '默认基础换手率门槛保持关闭');
+  ok(turnedOn.find((r) => r.id === 'turnoverMin').on === true, 'setRule 正确写入 on:true');
+  eq(F.removeRule(turnedOn, 'turnoverMin').length, base.length - 1,
     'removeRule 能移除条目（但默认条目会被 mergeList 恢复，见下）');
 
   const custom = F.makeRule({ field: 'pe', op: '<=', value: 50 });
   ok(custom.id && custom.custom === true, 'makeRule 生成带 id 的自定义条件');
-  const withCustom = turnedOff.concat([custom]);
+  const withCustom = base.concat([custom]);
   const merged = F.mergeList(base, withCustom);
   ok(merged.some((r) => r.id === custom.id), 'mergeList 保留自定义条件');
   ok(merged.find((r) => r.id === 'turnoverMin').on === false, 'mergeList 保留用户的关闭状态');
@@ -294,7 +298,10 @@ async function testFilters() {
   /* ---------- resolveFilterConfig 迁移与序列化 ---------- */
   const def = F.resolveFilterConfig(null, {});
   eq(def.mainline.topN, 20, '默认主线 TopN = 20');
-  ok(def.base.every((r) => r.on !== false), '默认基础条件全部开启');
+  ok(def.base.filter((r) => r.id !== 'turnoverMin').every((r) => r.on !== false),
+    '默认基础条件除换手率外全部开启');
+  ok(def.base.find((r) => r.id === 'turnoverMin').on === false,
+    '默认基础池关闭盘中换手率下限');
   ok(!def.base.some((r) => r.id === 'amountMin'), '基础过滤不再重复限制成交额');
   ok(!def.strategies.momentum.stage1.some((r) => r.id === 'm1_mktCap'),
     '趋势策略不再重复限制基础市值上限');
@@ -314,6 +321,18 @@ async function testFilters() {
   };
   const migrated = F.resolveFilterConfig(oldConfig, {});
   ok(!migrated.base.some((r) => r.id === 'amountMin'), '旧配置迁移时移除基础成交额重复项');
+  const migratedTurnover = F.resolveFilterConfig({
+    v: 1,
+    base: [{ id: 'turnoverMin', on: true, kind: 'field', field: 'turnover', op: '>=', value: 0.5 }],
+  }, {});
+  ok(migratedTurnover.base.find((r) => r.id === 'turnoverMin').on === false,
+    '旧配置自动关闭默认 0.5% 基础换手率门槛');
+  const customTurnover = F.resolveFilterConfig({
+    v: 1,
+    base: [{ id: 'turnoverMin', on: true, kind: 'field', field: 'turnover', op: '>=', value: 0.8 }],
+  }, {});
+  ok(customTurnover.base.find((r) => r.id === 'turnoverMin').on === true,
+    '旧配置保留用户自定义换手率门槛');
   ok(!migrated.strategies.momentum.stage1.some((r) => r.id === 'm1_mktCap'),
     '旧配置迁移时移除趋势市值重复项');
   ok(!migrated.strategies.dragon.stage1.some((r) => ['d1_mainRank', 'd1_mktCap'].includes(r.id)),
@@ -465,7 +484,7 @@ async function testFilters() {
 
   // 改阈值：基础换手率门槛提到 10% → 股票被剔除
   const cfgC = F.resolveFilterConfig(null, {});
-  cfgC.base = F.setRule(cfgC.base, 'turnoverMin', { value: 10 });
+  cfgC.base = F.setRule(cfgC.base, 'turnoverMin', { on: true, value: 10 });
   const rC = U.buildUniverse(pool, { capital: 50000, maxPicks: 5, filterConfig: cfgC });
   eq(rC.pool.length, 0, '把换手率门槛改到 10% 后，全部被剔除');
 
@@ -559,6 +578,7 @@ async function testFilters() {
   const baseSettings = { capital: 50000, maxPicks: 5, strategy: 'balanced', filterConfig: null };
   const fakeState = {
     rows: syncRows, boards: [], indexKl: [], klines: new Map(), ztPool: [], dtPool: [],
+    mainlineStocks: [{ name: '测试板块', stocks: [{ code: '600001', name: '甲科技', amount: 3e8 }] }],
     settings: baseSettings, poolStats: new (U.FilterStats)(),
   };
   const st1 = E.rebuildPool(fakeState, baseSettings);
@@ -584,6 +604,8 @@ async function testFilters() {
 
   // 切换策略 → 计划按新策略生成
   const resBal = E.analyze(st1, { settings: baseSettings });
+  eq(resBal.mainlineStocks[0].stocks[0].code, '600001',
+    'analyze 保留 loadAll 获取的主线板块成分股');
   const resLimit = E.analyze(st1, { settings: { ...baseSettings, strategy: 'limitup' } });
   const resRelay = E.analyze(st1, { settings: { ...baseSettings, strategy: 'emotionRelay' } });
   eq(resBal.strategy, 'balanced', '默认策略为 balanced');
@@ -734,6 +756,16 @@ async function testMainline() {
   ok(constituents.every((board) => board.stocks.length === 5), '每个板块最多展示 5 只成分股');
   eq(constituents[0].stocks[0].code, '600005', '板块成分股按成交额降序排列');
   ok(constituents[0].stocks.some((stock) => stock.code === '600005'), '行业罗马数字后缀可匹配板块');
+  const rankedMembers = M.rankBoardConstituents(
+    { name: '板块代码匹配' },
+    Array.from({ length: 7 }, (_, i) => ({
+      code: String(600100 + i), name: `成员${i}`, amount: (i + 1) * 10,
+    })),
+  );
+  eq(rankedMembers.stocks.length, 5, '按板块代码取得成员后仍只保留成交额前 5 股');
+  eq(rankedMembers.stocks[0].code, '600106', '直接板块成分按成交额降序');
+  ok(rankedMembers.stocks.every((stock, i, arr) => i === 0 || arr[i - 1].amount >= stock.amount),
+    '直接板块成分股成交额顺序正确');
   const romanBoard = M.topBoardConstituents(
     [{ code: '600099', name: '白酒股', industry: '白酒Ⅲ', amount: 100 }],
     { top: [{ name: '白酒Ⅲ' }] },
@@ -1697,6 +1729,7 @@ async function testBacktest() {
 async function testApiOffline() {
   const A = await import(url('api.js') + '?offline-test');
   const E = await import(url('engine.js'));
+  const M = await import(url('market.js'));
   describe('api.js · 解析与常量（离线部分）');
 
   // secid 前缀
@@ -1924,6 +1957,204 @@ async function testApiOffline() {
   eq(failedRequestError && failedRequestError.attempts, 2, 'ApiError 记录该接口的实际请求次数');
   eq(failedRequestError && failedRequestError.host, 'quotes.example.test', 'ApiError 记录失败主机');
 
+  const savedFetchForIndexes = globalThis.fetch;
+  let indexRequestHost = '';
+  globalThis.fetch = async (input) => {
+    indexRequestHost = new URL(String(input)).hostname;
+    return new Response(JSON.stringify({
+      data: { diff: [
+        { f12: '000001', f2: 3640.8, f3: 0.03 },
+        { f12: '399001', f2: 10713.6, f3: -0.51 },
+        { f12: '399006', f2: 2318.5, f3: -0.74 },
+      ] },
+    }), { status: 200 });
+  };
+  let indexRows = [];
+  try {
+    indexRows = await A.fetchIndexes();
+  } finally {
+    globalThis.fetch = savedFetchForIndexes;
+  }
+  ok(indexRequestHost !== 'push2test.eastmoney.com', '指数行情排除数据异常的 push2test 镜像');
+  eq(indexRows.find((row) => row.f12 === '399001')?.f3, -0.51,
+    '指数涨跌幅保留生产镜像返回值');
+  eq(indexRows.find((row) => row.f12 === '399006')?.f3, -0.74,
+    '创业板指数涨跌幅使用生产镜像');
+
+  const savedFetchForSnapshot = globalThis.fetch;
+  const snapshotRequestUrls = [];
+  globalThis.fetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    snapshotRequestUrls.push(requestUrl);
+    if (requestUrl.pathname.endsWith('/api/qt/clist/get')) {
+      return new Response(JSON.stringify({
+        data: { total: 2, diff: [
+          { f12: '301050', f2: 21.49, f3: 0.28, f18: 21.43, f14: '雷电微力' },
+          { f12: '000001', f2: 13.41, f3: 10.01, f18: 12.19, f14: '平安银行' },
+        ] },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      data: { diff: [
+        { f12: '301050', f2: 20.94, f3: -2.29, f18: 21.43, f14: '雷电微力' },
+        { f12: '000001', f2: 12.08, f3: -0.90, f18: 12.19, f14: '平安银行' },
+      ] },
+    }), { status: 200 });
+  };
+  let calibratedRows = [];
+  try {
+    calibratedRows = await A.fetchSnapshot({ fields: 'f2,f3,f12,f14,f18' });
+  } finally {
+    globalThis.fetch = savedFetchForSnapshot;
+  }
+  eq(calibratedRows.find((row) => row.f12 === '301050')?.f3, -2.29,
+    '全市场快照用生产行情覆盖 push2test 的错误涨跌幅');
+  eq(calibratedRows.find((row) => row.f12 === '000001')?.f2, 12.08,
+    '全市场快照用生产行情覆盖 push2test 的错误价格');
+  eq(snapshotRequestUrls.some((requestUrl) => requestUrl.pathname.endsWith('/api/qt/clist/get')), true,
+    '全市场股票清单通过 clist 接口获取');
+  eq(snapshotRequestUrls.some((requestUrl) =>
+    requestUrl.pathname.endsWith('/api/qt/ulist.np/get') &&
+    requestUrl.hostname !== 'push2test.eastmoney.com'), true,
+  '快照报价改从生产镜像获取');
+  const breadth = M.breadthScore(calibratedRows).detail;
+  eq(breadth.up, 0, '市场涨家数基于生产行情计算');
+  eq(breadth.dn, 2, '市场跌家数基于生产行情计算');
+
+  let quoteBatchAttempts = 0;
+  globalThis.fetch = async () => {
+    quoteBatchAttempts++;
+    const diff = quoteBatchAttempts === 1
+      ? [{ f12: '301050', f3: -2.29 }]
+      : [{ f12: '000001', f3: -0.90 }];
+    return new Response(JSON.stringify({ data: { diff } }), { status: 200 });
+  };
+  let retriedQuotes = [];
+  try {
+    retriedQuotes = await A.fetchQuotes(['301050', '000001'], 'f3,f12', {
+      retryRounds: 2,
+      limit: 1,
+    });
+  } finally {
+    globalThis.fetch = savedFetchForSnapshot;
+  }
+  eq(retriedQuotes.length, 2, '生产行情部分缺失时重试未返回的证券');
+  eq(quoteBatchAttempts, 2, '行情重试只请求仍缺报价的批次');
+
+  globalThis.fetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    if (requestUrl.pathname.endsWith('/api/qt/clist/get')) {
+      return new Response(JSON.stringify({
+        data: { total: 1, diff: [{ f12: '301050', f2: 21.49, f3: 0.28 }] },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: { diff: [] } }), { status: 200 });
+  };
+  let incompleteSnapshotError = null;
+  try {
+    await A.fetchSnapshot({ fields: 'f2,f3,f12' });
+  } catch (error) {
+    incompleteSnapshotError = error;
+  } finally {
+    globalThis.fetch = savedFetchForSnapshot;
+  }
+  ok(incompleteSnapshotError instanceof A.ApiError &&
+    incompleteSnapshotError.message.includes('生产行情报价不完整'),
+  '生产行情不完整时拒绝返回测试镜像报价');
+
+  const savedWindowForProxy = globalThis.window;
+  const originalProxyFetch = globalThis.fetch;
+  let proxyTarget = '';
+  globalThis.window = { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765' } };
+  globalThis.fetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    if (requestUrl.hostname === 'push2test.eastmoney.com') throw new TypeError('Failed to fetch');
+    if (requestUrl.pathname === '/__api/eastmoney') {
+      proxyTarget = requestUrl.searchParams.get('url') || '';
+      return new Response(JSON.stringify({ data: { total: 1 } }), { status: 200 });
+    }
+    throw new Error('Unexpected request: ' + requestUrl.href);
+  };
+  let proxyResult = null;
+  try {
+    proxyResult = await A.getJSON('https://push2test.eastmoney.com/api/qt/clist/get?pn=1', {
+      retry: 0, jsonp: false, rotate: false, timeout: 100,
+    });
+  } finally {
+    globalThis.fetch = originalProxyFetch;
+    if (savedWindowForProxy === undefined) delete globalThis.window;
+    else globalThis.window = savedWindowForProxy;
+  }
+  eq(proxyResult && proxyResult.data.total, 1, '本地服务同源转发可恢复跨域失败的行情请求');
+  eq(proxyTarget, 'https://push2test.eastmoney.com/api/qt/clist/get?pn=1',
+    '同源转发只转发原行情 URL');
+
+  const mirrorRequests = [];
+  const displayBars = Array.from({ length: 60 }, (_, i) => {
+    const date = new Date(2026, 0, 1 + i);
+    const pad = (value) => String(value).padStart(2, '0');
+    const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    const close = 10 + i * 0.01;
+    return `${day},${close},${close},${close + 0.02},${close - 0.02},1000,10000`;
+  });
+  let displayKline = null;
+  globalThis.fetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    mirrorRequests.push(requestUrl);
+    if (requestUrl.hostname === 'push2test.eastmoney.com') {
+      return new Response(JSON.stringify({ data: { klines: displayBars } }), { status: 200 });
+    }
+    throw new TypeError('Failed to fetch');
+  };
+  try {
+    displayKline = await A.fetchKlineForDisplay('600001', 60, {
+      retry: 3, fallbackRetry: 0, jsonp: false, timeout: 100,
+    });
+  } catch (e) {
+    displayKline = null;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const hisHosts = [...new Set(mirrorRequests
+    .filter((requestUrl) => requestUrl.hostname.includes('push2his'))
+    .map((requestUrl) => requestUrl.hostname))];
+  eq(hisHosts.length, 4, '日 K 重试按固定顺序覆盖四个不同 push2his 镜像');
+  eq(mirrorRequests[mirrorRequests.length - 1].hostname, 'push2test.eastmoney.com',
+    '详情日 K 主镜像失败后回退到 push2test');
+  ok(!!displayKline && A.klineDisplayQuality(displayKline).ok,
+    '详情日 K 备用源通过质量检查后才返回');
+
+  let boardRequestUrl = '';
+  globalThis.fetch = async (input) => {
+    boardRequestUrl = String(input);
+    return new Response(JSON.stringify({
+      data: {
+        total: 150,
+        diff: Array.from({ length: 100 }, (_, i) => ({
+          f12: String(600000 + i), f14: `成员${i}`, f6: (100 - i) * 1000,
+        })),
+      },
+    }), { status: 200 });
+  };
+  let boardRows = [];
+  try {
+    boardRows = await A.fetchBoardConstituents('BK1307', { retry: 0 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const boardUrl = new URL(boardRequestUrl);
+  eq(boardUrl.searchParams.get('fs'), 'b:BK1307', '板块成分股使用板块代码查询');
+  eq(boardUrl.searchParams.get('fid'), 'f6', '板块成分接口按成交额排序');
+  eq(boardUrl.searchParams.get('pn'), '1', '板块成分查询只请求首屏');
+  eq(boardRows.length, 100, '大板块首屏返回 100 个成分候选供前五筛选');
+  let invalidBoardError = null;
+  try {
+    await A.fetchBoardConstituents('not-a-board');
+  } catch (error) {
+    invalidBoardError = error;
+  }
+  ok(invalidBoardError instanceof TypeError, '拒绝无效板块代码');
+
   const T = await import(url('views/today.js'));
   const sampleTime = Date.parse('2026-12-03T10:00:00');
   const currentData = { loadedAt: sampleTime };
@@ -2071,6 +2302,21 @@ async function testLive() {
   const boards = await A.fetchBoards({ limit: 6 });
   console.log(` ${boards.length} 个`);
   ok(boards.length > 900, '板块数 > 900', '实际 ' + boards.length);
+  const ml = M.analyzeMainline(boards);
+  process.stdout.write('  拉取 Top 6 板块成分股…');
+  const boardConstituents = await Promise.all(ml.top.slice(0, 6).map(async (board) => ({
+    board,
+    rows: await A.fetchBoardConstituents(board.f12),
+  })));
+  console.log(' 完成');
+  ok(boardConstituents.every(({ rows }) => rows.length >= 5),
+    'Top 6 板块均可按板块代码取到至少 5 只成分股',
+    boardConstituents.map(({ board, rows }) => `${board.name}:${rows.length}`).join(' / '));
+  ok(boardConstituents.every(({ board, rows }) => {
+    const ranked = M.rankBoardConstituents(board, rows.map(U.normalizeStock)).stocks;
+    return ranked.length === 5 && ranked.every((stock, i) =>
+      i === 0 || ranked[i - 1].amount >= stock.amount);
+  }), 'Top 6 每个板块展示成交额前 5 股');
 
   // 3. 建池
   const { pool } = U.buildUniverse(rows, { capital: 50000, maxPicks: 5 });
@@ -2097,7 +2343,6 @@ async function testLive() {
   if (prices.length) info('价格中位数', prices[Math.floor(prices.length / 2)].toFixed(2) + ' 元');
 
   // 4. 主线
-  const ml = M.analyzeMainline(boards);
   console.log('  有效板块 ' + ml.all.length + ' 个');
   inRange(ml.all.length, 500, 800, '有效板块数在 [500,800]', '实际 ' + ml.all.length);
   eq(ml.top.length, 20, '主线 Top20');

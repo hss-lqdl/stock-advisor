@@ -1,12 +1,12 @@
 /* ============================================================
    api.js — 东方财富公开行情接口封装
-   纯前端直连：已实测东财对任意 Origin 反射式放行 CORS
-   兜底：JSONP（cb= 参数）当 fetch 被拦时自动降级
+   浏览器直连东财；本地 Node 服务提供受限同源转发兜底
+   静态托管环境仍可在 fetch 失败时降级到 JSONP
    ============================================================ */
 
 const HOST_PUSH = 'https://push2test.eastmoney.com';
 /*
- * 日 K 必须走 push2his 系，不能用 push2test！
+ * 用于因子计算的日 K 必须走 push2his 系，不能用 push2test！
  * 【实测 2026-10-26】push2test 的 kline 数据窗口被截断：lmt=250 时
  *   1.600519 只回 116 根（首根固定 2026-02-27）、1.688648 只回 73 根、
  *   1.601607 只回 99 根，且中间有 28~57 天的大段缺口（lmt/beg/fqt 全改也无效）。
@@ -19,21 +19,12 @@ const HOST_EX   = 'https://push2ex.eastmoney.com';
 /* 统一查询参数：fltt=2 是必须的，否则数值会被放大 100 倍 */
 const BASE = 'fltt=2&invt=2';
 
-/* ============================================================
-   主机故障转移（已实测：push2 主域名会间歇性 "other side closed"，
-   而 1/2/4/5/8/10.push2 与 push2test 是等价镜像，可无缝替换）
-   ============================================================ */
+/* ---------------- 主机故障转移 ---------------- */
 
 /**
- * 可互换的行情镜像主机。
- *
- * 【实测依据 2026-10-26】东财主域名 push2 / push2his 会整段路由劣化：
- *   TCP 443 可连（24ms）、TLS 1.3 握手成功，但发完 HTTP 请求即被 RST
- *   （Node 侧表现为 UND_ERR_SOCKET / other side closed），持续 20s 以上不恢复。
- *   而 push2test.eastmoney.com 在 HTTPS 下对 clist / ulist / kline 全部 5/5 成功，
- *   且返回的是实时生产数据（盘中两次请求成交额从 310499621 增至 310559725），
- *   数据字段与主域名逐字段一致。
- * 因此把 push2test 放第一位，其余域名作为后备（它们可能在不同网络环境下更好）。
+ * 可互换的 clist 行情镜像。
+ * push2test 可用于拉取股票清单，但它的快照报价在部分深市股票上不准确；
+ * f2/f3 等实时字段必须再用 PRODUCTION_MIRRORS 的 ulist 报价校准。
  *
  * 【刻意排除 push2delay.eastmoney.com】它是延迟行情源，用于实盘交易会给出错误价格，
  * 宁可失败也不能用延迟数据下单。
@@ -47,6 +38,9 @@ const PUSH_MIRRORS = [
   '4.push2.eastmoney.com',
   '5.push2.eastmoney.com',
 ];
+const PRODUCTION_MIRRORS = PUSH_MIRRORS.filter((host) => host !== 'push2test.eastmoney.com');
+const HOST_QUOTE = 'https://push2.eastmoney.com';
+const HOST_INDEX = HOST_QUOTE;
 
 /**
  * push2his 系（日 K）镜像。
@@ -58,7 +52,7 @@ const PUSH_MIRRORS = [
  *   6.push2his   ok=17/30 full=17
  * 单主机成功率约 55%，四主机轮转 + 每主机重试后综合成功率 ≈ 96%，足够冷启动使用。
  * 注意：这 4 个主机对 clist/ulist 全部失败，快照必须走 PUSH_MIRRORS（已分池）。
- * 也刻意不含 push2test：它的 kline 数据窗口残缺（见 HOST_HIS 注释）。
+ * 不把 push2test 放进策略 K 线镜像池；详情图表可单独请求短窗口并做质量校验。
  */
 const HIS_MIRRORS = [
   '3.push2his.eastmoney.com',
@@ -148,16 +142,16 @@ export function hostHealthSnapshot() {
  * @param {string} url
  * @param {number} n 轮转序号
  */
-export function rewriteHost(url, n = 0) {
+export function rewriteHost(url, n = 0, mirrorPool = null) {
   const host = hostOf(url);
   if (!host) return url;
 
   let mirrors = null;
   if (PUSH_HOST_SET.has(host)) {
     // 日K 走 HIS 镜像池（push2his 系），其余走 PUSH 镜像池
-    mirrors = url.includes('/kline/') ? HIS_MIRRORS : PUSH_MIRRORS;
+    mirrors = mirrorPool || (url.includes('/kline/') ? HIS_MIRRORS : PUSH_MIRRORS);
   } else if (HIS_HOST_SET.has(host)) {
-    mirrors = HIS_MIRRORS;
+    mirrors = mirrorPool || HIS_MIRRORS;
   } else {
     return url;                       // push2ex 等其它服务保持原样
   }
@@ -235,13 +229,17 @@ export async function getJSON(url, opts = {}) {
   const timeout = opts.timeout ?? DEFAULT_TIMEOUT;
   const retry = opts.retry ?? DEFAULT_RETRY;
   const rotate = opts.rotate !== false;      // 是否启用镜像轮转
+  // Freeze mirror order before requests mutate host health; otherwise retries can revisit one host.
+  const tryUrls = Array.from({ length: retry + 1 }, (_, attempt) =>
+    rotate ? rewriteHost(url, attempt, opts.mirrorPool) : url,
+  );
   let lastErr = null;
   let requests = 0;
   let fallbackAttempted = false;
   let lastTryUrl = url;
 
   for (let attempt = 0; attempt <= retry; attempt++) {
-    const tryUrl = rotate ? rewriteHost(url, attempt) : url;
+    const tryUrl = tryUrls[attempt];
     lastTryUrl = tryUrl;
     requests++;
     try {
@@ -251,17 +249,28 @@ export async function getJSON(url, opts = {}) {
     } catch (e) {
       markHost(hostOf(tryUrl), false);
       lastErr = e;
-      // JSONP 兜底：仅当这是 fetch 层失败（CORS/网络被拦）且只试一次。
-      // 路由 RST 类故障 JSONP 同样会失败，所以不占用重试预算。
-      if (attempt === 0 && opts.jsonp !== false && isNetworkError(e)) {
+      // Fetch 网络失败时仅额外尝试一次本地转发/JSONP，不占用镜像重试预算。
+      if (attempt === 0 && isNetworkError(e)) {
         fallbackAttempted = true;
-        try {
-          const data = await jsonpJSON(tryUrl, timeout);
-          markHost(hostOf(tryUrl), true);
-          return data;
-        } catch (e2) {
-          markHost(hostOf(tryUrl), false);
-          lastErr = e;
+        const proxyUrl = localEastmoneyProxyURL(tryUrl);
+        if (proxyUrl) {
+          try {
+            const data = await fetchJSON(proxyUrl, timeout);
+            markHost(hostOf(tryUrl), true);
+            return data;
+          } catch (proxyError) {
+            lastErr = proxyError;
+          }
+        }
+        if (opts.jsonp !== false) {
+          try {
+            const data = await jsonpJSON(tryUrl, timeout);
+            markHost(hostOf(tryUrl), true);
+            return data;
+          } catch (e2) {
+            markHost(hostOf(tryUrl), false);
+            lastErr = e;
+          }
         }
       }
       // 退避：路由劣化需要秒级恢复，指数退避比固定 220ms 更有效
@@ -281,6 +290,27 @@ function isNetworkError(e) {
   if (!e) return false;
   const msg = String(e.message || e.name || '');
   return /Failed to fetch|NetworkError|load failed|other side closed|ECONNRESET|ECONNREFUSED|UND_ERR/i.test(msg);
+}
+
+function localEastmoneyProxyURL(url) {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const { hostname, origin } = window.location;
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const isPrivateIPv4 = /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+  const isLoopback = host === 'localhost' || host === '::1' || /^127\./.test(host);
+  if (!origin || (!isPrivateIPv4 && !isLoopback)) return '';
+
+  try {
+    const target = new URL(url);
+    if (target.protocol !== 'https:' || !target.hostname.endsWith('.eastmoney.com')) return '';
+    const proxy = new URL('/__api/eastmoney', origin);
+    proxy.searchParams.set('url', target.href);
+    return proxy.href;
+  } catch (error) {
+    return '';
+  }
 }
 
 async function fetchJSON(url, timeout) {
@@ -534,15 +564,31 @@ export async function fetchList(fs, fields, opt = {}) {
   return uniq;
 }
 
-/** 全市场快照 */
-export function fetchSnapshot(opt = {}) {
-  return fetchList(FS_ALL, opt.fields || F_SNAP_FULL, {
+/** 全市场快照；test 清单的实时字段必须由生产行情镜像覆盖后才能参与计算。 */
+export async function fetchSnapshot(opt = {}) {
+  const fields = opt.fields || F_SNAP_FULL;
+  const rows = await fetchList(FS_ALL, fields, {
     limit: opt.limit || 6,
     onPage: opt.onPage,
     timeout: opt.timeout,
     sortField: 'f12',
     requireComplete: true,
   });
+  if (!rows.length) return rows;
+
+  const quotes = await fetchQuotes(rows.map((row) => row.f12), fields, {
+    limit: opt.limit || 6,
+    onProgress: opt.onQuoteProgress,
+  });
+  const quoteByCode = new Map(quotes.map((quote) => [String(quote.f12), quote]));
+  const missing = rows.filter((row) => !quoteByCode.has(String(row.f12)));
+  if (missing.length) {
+    throw new ApiError(
+      `生产行情报价不完整：已校准 ${quoteByCode.size}/${rows.length} 只，缺少 ${missing.length} 只；已拒绝使用测试镜像报价`,
+      `${HOST_QUOTE}/api/qt/ulist.np/get`,
+    );
+  }
+  return rows.map((row) => ({ ...row, ...quoteByCode.get(String(row.f12)) }));
 }
 
 /** 板块列表（概念 + 行业合并） */
@@ -554,6 +600,20 @@ export async function fetchBoards(opt = {}) {
   ]);
   const tag = (arr, type) => arr.map((b) => ({ ...b, _type: type }));
   return [...tag(concepts, 'concept'), ...tag(industries, 'industry')];
+}
+
+/** 按东方财富板块代码获取其成分股，首屏即按成交额排序。 */
+export function fetchBoardConstituents(boardCode, opt = {}) {
+  const code = String(boardCode || '').trim();
+  if (!/^BK\d{4,6}$/.test(code)) throw new TypeError('无效板块代码');
+  return fetchList(`b:${code}`, opt.fields || F_SNAP_LITE, {
+    pages: 1,
+    pageSize: 100,
+    limit: opt.limit || 1,
+    timeout: opt.timeout,
+    retry: opt.retry,
+    sortField: 'f6',
+  });
 }
 
 /* ---------------- 批量行情（ulist） ---------------- */
@@ -571,38 +631,54 @@ export function secidOf(code) {
  * 批量拉取行情（单次最多 100 个 secid，自动分批）
  * @param {string[]} codes 6 位代码
  * @param {string} fields
- * @param {object} opt { limit, onProgress }
+ * @param {object} opt { limit, onProgress, retryRounds }
  */
 export async function fetchQuotes(codes, fields = F_SNAP_LITE, opt = {}) {
   const list = Array.from(new Set(codes.map(String)));
   if (!list.length) return [];
 
-  const chunks = [];
-  for (let i = 0; i < list.length; i += ULIST_MAX) {
-    chunks.push(list.slice(i, i + ULIST_MAX));
+  const quoteByCode = new Map();
+  let pending = list;
+  const maxRounds = Math.max(1, Math.min(4, opt.retryRounds || 3));
+
+  for (let round = 0; round < maxRounds && pending.length; round++) {
+    const chunks = [];
+    for (let i = 0; i < pending.length; i += ULIST_MAX) {
+      chunks.push(pending.slice(i, i + ULIST_MAX));
+    }
+
+    const tasks = chunks.map((chunk) => async () => {
+      const secids = chunk.map(secidOf).join(',');
+      const url = `${HOST_QUOTE}/api/qt/ulist.np/get?${BASE}&secids=${secids}&fields=${fields}`;
+      const j = await getJSON(url, { timeout: 10000, mirrorPool: PRODUCTION_MIRRORS });
+      const d = j && j.data;
+      if (!d || !d.diff) return [];
+      return Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
+    });
+
+    const rs = await withProgress(tasks, opt.limit || 5, (done, total) => {
+      if (opt.onProgress) opt.onProgress(done, total, round + 1, maxRounds);
+    });
+    for (let i = 0; i < rs.length; i++) {
+      if (!Array.isArray(rs[i])) continue;
+      const requested = new Set(chunks[i]);
+      for (const quote of rs[i]) {
+        const code = String(quote && quote.f12 || '');
+        if (requested.has(code)) quoteByCode.set(code, quote);
+      }
+    }
+    pending = pending.filter((code) => !quoteByCode.has(code));
   }
 
-  const tasks = chunks.map((chunk) => async () => {
-    const secids = chunk.map(secidOf).join(',');
-    const url = `${HOST_PUSH}/api/qt/ulist.np/get?${BASE}&secids=${secids}&fields=${fields}`;
-    const j = await getJSON(url, { timeout: 10000 });
-    const d = j && j.data;
-    if (!d || !d.diff) return [];
-    return Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
-  });
-
-  const rs = await withProgress(tasks, opt.limit || 5, opt.onProgress);
-  const out = [];
-  for (const r of rs) if (Array.isArray(r)) out.push(...r);
-  return out;
+  return list.filter((code) => quoteByCode.has(code)).map((code) => quoteByCode.get(code));
 }
 
 /** 指数行情 */
 export async function fetchIndexes() {
   const secids = '1.000001,0.399001,0.399006,1.000688,0.399905';
-  const url = `${HOST_PUSH}/api/qt/ulist.np/get?${BASE}&secids=${secids}` +
+  const url = `${HOST_INDEX}/api/qt/ulist.np/get?${BASE}&secids=${secids}` +
     `&fields=f2,f3,f4,f12,f14,f15,f16,f17,f18`;
-  const j = await getJSON(url, { timeout: 8000 });
+  const j = await getJSON(url, { timeout: 8000, mirrorPool: PRODUCTION_MIRRORS });
   const d = j && j.data;
   if (!d || !d.diff) return [];
   return Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
@@ -617,15 +693,64 @@ export async function fetchIndexes() {
  */
 export async function fetchKline(code, lmt = 120, opt = {}) {
   const secid = secidOf(code);
-  const url =
-    `${HOST_HIS}/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1` +
-    `&lmt=${lmt}&end=20500101&fields1=f1,f2&fields2=${F_KLINE}`;
-  const j = await getJSON(url, { timeout: opt.timeout || 12000, retry: opt.retry ?? 4 });
+  const url = dailyKlineUrl(HOST_HIS, secid, lmt);
+  const j = await getJSON(url, {
+    timeout: opt.timeout || 12000,
+    retry: opt.retry ?? 4,
+    jsonp: opt.jsonp,
+  });
   const d = j && j.data;
   if (!d || !Array.isArray(d.klines) || !d.klines.length) {
     throw new ApiError('无 K 线数据', url);
   }
   return parseKlines(d.klines);
+}
+
+/**
+ * 详情图表专用日 K：push2his 不可用或数据有缺口时，尝试质量校验通过的短周期备用数据。
+ * 备用数据只供画图，不进入策略因子和推荐计算。
+ */
+export async function fetchKlineForDisplay(code, lmt = 60, opt = {}) {
+  const secid = secidOf(code);
+  const limit = Math.min(60, Math.max(1, Math.floor(Number(lmt)) || 60));
+  const primaryUrl = dailyKlineUrl(HOST_HIS, secid, limit);
+  let primaryError;
+
+  try {
+    const kl = await fetchKline(code, limit, opt);
+    const quality = klineDisplayQuality(kl);
+    if (!quality.ok) throw new ApiError(`日 K 质量检查未通过：${quality.reason}`, primaryUrl);
+    return kl;
+  } catch (error) {
+    primaryError = error;
+  }
+
+  const fallbackUrl = dailyKlineUrl(HOST_PUSH, secid, limit);
+  try {
+    const j = await getJSON(fallbackUrl, {
+      timeout: opt.timeout || 12000,
+      retry: opt.fallbackRetry ?? 1,
+      jsonp: opt.jsonp,
+      rotate: false,
+    });
+    const d = j && j.data;
+    if (!d || !Array.isArray(d.klines) || !d.klines.length) {
+      throw new ApiError('无备用日 K 数据', fallbackUrl);
+    }
+    const kl = parseKlines(d.klines);
+    const quality = klineDisplayQuality(kl);
+    if (!quality.ok) {
+      throw new ApiError(`备用日 K 质量检查未通过：${quality.reason}`, fallbackUrl);
+    }
+    return kl;
+  } catch (fallbackError) {
+    throw mergeAttemptErrors(primaryError, fallbackError);
+  }
+}
+
+function dailyKlineUrl(host, secid, lmt) {
+  return `${host}/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1` +
+    `&lmt=${lmt}&end=20500101&fields1=f1,f2&fields2=${F_KLINE}`;
 }
 
 /** 拉取最近交易日的 1 分钟 K 线，用于股票详情里的盘中分时图。 */

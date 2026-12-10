@@ -8,8 +8,8 @@
      拿不到截图。改用 puppeteer-core 走 CDP 协议控制浏览器，可以正常出图。
 
    用法：
-     node tools/e2e-browser.mjs                    # 手机尺寸 iPhone 14 Pro
-     node tools/e2e-browser.mjs --live             # 允许真实联网抓数据（较慢）
+     node tools/e2e-browser.mjs                    # 固定行情样本，不依赖外网
+     node tools/e2e-browser.mjs --live             # 真实联网抓数据（较慢）
      node tools/e2e-browser.mjs --out shots        # 截图输出目录
 
    输出：
@@ -89,6 +89,118 @@ function section(t) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const MOCK_STOCKS = [{
+  f2: 10,
+  f3: 1.2,
+  f5: 1000000,
+  f6: 100000000,
+  f8: 1.2,
+  f9: 10,
+  f10: 1.1,
+  f12: '600000',
+  f14: 'E2E样本股',
+  f15: 10.1,
+  f16: 9.9,
+  f17: 10,
+  f18: 9.9,
+  f20: 100000000000,
+  f21: 80000000000,
+  f23: 1.2,
+  f62: 1000000,
+  f100: '银行',
+  f103: '金融',
+}];
+
+const MOCK_BOARDS = [{
+  f2: 1,
+  f3: 0.2,
+  f12: 'BK0001',
+  f14: '银行',
+  f62: 500000000,
+  f104: 12,
+  f105: 3,
+  f109: 0.5,
+  f160: 0.8,
+}];
+
+const MOCK_INDEXES = [
+  { f12: '000001', f14: '上证指数', f2: 3200, f3: 0.4 },
+  { f12: '399001', f14: '深证成指', f2: 10000, f3: 0.6 },
+  { f12: '399006', f14: '创业板指', f2: 2000, f3: 0.8 },
+];
+
+function makeMockKlines(base = 3000, step = 2) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const pad = (value) => String(value).padStart(2, '0');
+  return Array.from({ length: 80 }, (_, i) => {
+    const date = new Date(today);
+    date.setDate(date.getDate() - 79 + i);
+    const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    const close = base + i * step;
+    return `${day},${close - 1},${close},${close + 5},${close - 5},1000000,1000000000`;
+  });
+}
+
+const MOCK_KLINES = makeMockKlines();
+const MOCK_STOCK_KLINES = makeMockKlines(10, 0.02);
+let mockedApiRequests = 0;
+
+async function handleBrowserRequest(request) {
+  const url = new URL(request.url());
+  if (!url.hostname.endsWith('.eastmoney.com')) {
+    await request.continue();
+    return;
+  }
+
+  mockedApiRequests++;
+  let data = {};
+  if (url.hostname.startsWith('push2ex.')) {
+    data = { tc: 0, pool: [] };
+  } else if (url.pathname.endsWith('/api/qt/clist/get')) {
+    const fs = url.searchParams.get('fs') || '';
+    let rows = [];
+    if (fs.startsWith('b:') || fs === 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23') {
+      rows = MOCK_STOCKS;
+    } else if (fs === 'm:90+t:2') {
+      rows = MOCK_BOARDS;
+    }
+    data = { total: rows.length, diff: rows };
+  } else if (url.pathname.endsWith('/api/qt/ulist.np/get')) {
+    const secids = new Set((url.searchParams.get('secids') || '').split(','));
+    const indexes = MOCK_INDEXES.filter((row) =>
+      secids.has('1.' + row.f12) || secids.has('0.' + row.f12),
+    );
+    if (indexes.length) {
+      data = { diff: indexes };
+    } else {
+      const codes = new Set([...secids].map((secid) => secid.split('.')[1]));
+      data = { diff: MOCK_STOCKS.filter((row) => codes.has(row.f12)) };
+    }
+  } else if (url.pathname.endsWith('/api/qt/stock/kline/get')) {
+    const secid = url.searchParams.get('secid');
+    if (url.hostname.includes('push2his') && secid === '1.600000') {
+      await request.respond({
+        status: 503,
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({ error: 'mock HIS outage for fallback coverage' }),
+      });
+      return;
+    }
+    data = { klines: secid === '1.600000' ? MOCK_STOCK_KLINES : MOCK_KLINES };
+  } else if (url.pathname.endsWith('/api/qt/stock/trends2/get')) {
+    data = { trends: [] };
+  }
+
+  await request.respond({
+    status: 200,
+    contentType: 'application/json',
+    headers: { 'access-control-allow-origin': '*' },
+    body: JSON.stringify({ data }),
+  });
+}
+
 /* ---------------- 主流程 ---------------- */
 
 async function main() {
@@ -126,6 +238,7 @@ async function main() {
   });
 
   const page = await browser.newPage();
+  if (!LIVE) await page.setRequestInterception(true);
 
   /* 收集 console / pageerror / requestfailed */
   const consoleErrors = [];
@@ -133,6 +246,13 @@ async function main() {
   const failedReqs = [];
   const allConsole = [];
 
+  if (!LIVE) {
+    page.on('request', (request) => {
+      handleBrowserRequest(request).catch((error) => {
+        console.error('浏览器请求处理失败', error);
+      });
+    });
+  }
   page.on('console', (m) => {
     const t = m.type();
     const txt = m.text();
@@ -186,6 +306,9 @@ async function main() {
   }
   ok('启动屏已消失', bootGone, bootGone ? '' : `${BOOT_WAIT_MS}ms 内仍可见${bootErr ? ' · ' + bootErr : ''}`);
   await sleep(600);
+  if (!LIVE) {
+    ok('E2E 使用本地固定行情样本', mockedApiRequests > 0, `已模拟 ${mockedApiRequests} 次行情请求`);
+  }
 
   /* ---------- 基本外壳断言 ---------- */
   section('外壳与 PWA 元信息');
@@ -378,9 +501,12 @@ async function main() {
           JSON.stringify(mobileNavLayout));
 
         await page.evaluate(() => document.querySelector('.tab-btn[data-tab="settings"]').click());
-        await page.waitForFunction(() => document.querySelector('#settingsContent .settings-filter-editor'), {
-          timeout: 5000,
-        });
+        await page.waitForFunction(() => {
+          const title = document.querySelector(
+            '#settingsContent .settings-filter-editor .card-title'
+          );
+          return title && title.textContent.trim() === '过滤条件设置';
+        }, { timeout: 10000 });
 
         /* ---- 过滤条件编辑器：可开关 / 可编辑 / 可自定义 ---- */
         const edCheck = await page.evaluate(() => {
@@ -507,9 +633,14 @@ async function main() {
             const card = [...document.querySelectorAll('#tab-settings .card')]
               .find((c) => (c.querySelector('.card-title') || {}).innerText
                 && c.querySelector('.card-title').innerText.includes('过滤条件设置'));
-            return card ? card.querySelectorAll('.rule-row.is-off').length : -1;
+            return card
+              ? [...card.querySelectorAll('.rule-row.is-off')]
+                .map((row) => (row.querySelector('.lbl') || {}).innerText || '')
+              : null;
           });
-          ok('「恢复默认」把关闭的条件重新打开', afterReset === 0, `is-off 行 ${afterReset}`);
+          ok('「恢复默认」恢复条件并保留默认关闭的换手率门槛',
+            !!afterReset && afterReset.length === 1 && afterReset[0].includes('换手率'),
+            `is-off 条件 ${JSON.stringify(afterReset)}`);
 
           /* 添加自定义条件后保留当前位置 */
           const beforeAddScroll = await page.evaluate(() => {
@@ -626,6 +757,58 @@ async function main() {
       }
     } catch (e) {
       ok(`Tab[${t.tab}] 渲染`, false, String(e.message || e));
+    }
+  }
+
+  if (!LIVE) {
+    section('主线成分股详情');
+    await page.evaluate(() => {
+      const todayTab = document.querySelector('.tab-btn[data-tab="today"]');
+      if (todayTab) todayTab.click();
+    });
+    try {
+      await page.waitForFunction(
+        () => !!document.querySelector('#todayContent .today-mainline-stock'),
+        { timeout: 5000 },
+      );
+      await page.evaluate(() => {
+        const stock = document.querySelector('#todayContent .today-mainline-stock');
+        if (stock) stock.click();
+      });
+      await page.waitForFunction(() => {
+        const mask = document.getElementById('sheetMask');
+        const title = document.querySelector('#sheetContent .sheet-title');
+        return mask && !mask.classList.contains('hidden') && title;
+      }, { timeout: 5000 });
+      const detail = await page.evaluate(() => ({
+        text: (document.querySelector('#sheetContent') || {}).innerText || '',
+        toast: (document.querySelector('.toast') || {}).innerText || '',
+      }));
+      ok('点击 Top 6 主线成分股可打开对应详情',
+        detail.text.includes('E2E样本股') && detail.text.includes('600000')
+          && !detail.toast.includes('未找到该股票数据'),
+        detail.text.slice(0, 100));
+      await page.waitForFunction(() => {
+        const status = document.querySelector('#sheetContent .chart-status');
+        return status && status.textContent.startsWith('显示 ');
+      }, { timeout: 15000 });
+      const dailyStatus = await page.$eval(
+        '#sheetContent .chart-status',
+        (status) => status.textContent,
+      );
+      ok('push2his 不可用时详情图表回退到合格日 K',
+        dailyStatus.includes('显示 60/80 根'),
+        dailyStatus);
+      await page.evaluate(() => {
+        const back = document.querySelector('#sheetContent .sheet-back');
+        if (back) back.click();
+      });
+      await page.waitForFunction(() => {
+        const mask = document.getElementById('sheetMask');
+        return !mask || mask.classList.contains('hidden');
+      }, { timeout: 3000 });
+    } catch (error) {
+      ok('点击 Top 6 主线成分股可打开对应详情', false, String(error.message || error));
     }
   }
 
@@ -887,7 +1070,7 @@ async function main() {
     realConsoleErrors.slice(0, 3).join(' | '));
 
   if (!LIVE) {
-    info(`离线模式下网络失败 ${failedReqs.length} 次（东财接口不可达，属预期）`);
+    info(`固定样本模式下浏览器请求失败 ${failedReqs.length} 次（行情响应由本地样本提供）`);
   } else {
     const emFails = failedReqs.filter((r) => /eastmoney\.com/.test(r.url));
     info(`东财接口失败 ${emFails.length} 次 / 总请求失败 ${failedReqs.length} 次`);
@@ -901,6 +1084,7 @@ async function main() {
   const report = {
     base: BASE,
     live: LIVE,
+    mockedApiRequests,
     at: new Date().toISOString(),
     loadMs,
     passed,

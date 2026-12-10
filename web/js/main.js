@@ -5,7 +5,7 @@
    ============================================================ */
 
 import {
-  fetchIndexes, fetchQuotes, fetchMinuteKline, fetchKline, klineDisplayQuality, ymd,
+  fetchIndexes, fetchQuotes, fetchMinuteKline, fetchKlineForDisplay, klineDisplayQuality, ymd,
 } from './api.js';
 import {
   loadAll, restoreFromCache, refreshPoolOnly, analyze, rebuildPool, marketPhase, isTradingDate, msToTail,
@@ -505,9 +505,19 @@ async function openStock(code) {
   if (r && Array.isArray(r.scored)) stock = r.scored.find((x) => x.code === codeStr);
   if (!stock && r && Array.isArray(r.picks)) stock = r.picks.find((x) => x.code === codeStr);
   if (!stock && S.state) stock = (S.state.pool || []).find((x) => x.code === codeStr);
+  if (!stock && r && Array.isArray(r.mainlineStocks)) {
+    for (const board of r.mainlineStocks) {
+      stock = (board.stocks || []).find((x) => x.code === codeStr);
+      if (stock) break;
+    }
+  }
   if (!stock && r && r.plan) {
     const it = r.plan.items.find((x) => x.code === codeStr);
     if (it) stock = { code: it.code, name: it.name, price: it.price, mainNames: it.mainNames };
+  }
+  if (!stock && S.state && Array.isArray(S.state.rows)) {
+    const row = S.state.rows.find((x) => String(x.f12 || x.code || '') === codeStr);
+    if (row) stock = row.f12 ? normalizeStock(row) : row;
   }
   if (!stock) { toast('未找到该股票数据'); return; }
 
@@ -567,7 +577,7 @@ async function openStock(code) {
   const charts = createStockCharts({
     dailyKline: kl,
     dailyError,
-    loadDaily: () => fetchKline(codeStr, 250),
+    loadDaily: () => fetchKlineForDisplay(codeStr, 60),
     prevClose: stock.prevClose,
     loadMinute: () => fetchMinuteKline(codeStr),
     canAutoRefresh: () => {
