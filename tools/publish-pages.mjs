@@ -73,13 +73,15 @@ const APEX = DOMAIN && DOMAIN.split('.').length === 2 ? DOMAIN : '';
  *  1. 默认 TLS 后端 schannel 在本机不可用，会报
  *     `schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS`，
  *     换成 openssl 后端即正常。
- *  2. 把 Token 拼进 remote URL（https://x-access-token:TOKEN@...）同样会踩上面的错，
+ *  2. Git 默认 HTTP 协议在当前网络下会导致 GitHub 连接重置，固定使用 HTTP/1.1。
+ *  3. 把 Token 拼进 remote URL（https://x-access-token:TOKEN@...）同样会踩上面的错，
  *     且容易把 Token 写进日志，因此改用 http.extraHeader 传 Basic 认证。
  */
 function authArgs() {
   const basic = Buffer.from(`x-access-token:${TOKEN}`).toString('base64');
   return [
     '-c', 'http.sslBackend=openssl',
+    '-c', 'http.version=HTTP/1.1',
     '-c', `http.extraHeader=Authorization: Basic ${basic}`,
   ];
 }
