@@ -1988,9 +1988,10 @@ async function testApiOffline() {
     snapshotRequestUrls.push(requestUrl);
     if (requestUrl.pathname.endsWith('/api/qt/clist/get')) {
       return new Response(JSON.stringify({
-        data: { total: 2, diff: [
+        data: { total: 3, diff: [
           { f12: '301050', f2: 21.49, f3: 0.28, f18: 21.43, f14: '雷电微力' },
           { f12: '000001', f2: 13.41, f3: 10.01, f18: 12.19, f14: '平安银行' },
+          { f12: '689054', f2: '-', f3: '-', f18: '-' },
         ] },
       }), { status: 200 });
     }
@@ -2011,8 +2012,18 @@ async function testApiOffline() {
     '全市场快照用生产行情覆盖 push2test 的错误涨跌幅');
   eq(calibratedRows.find((row) => row.f12 === '000001')?.f2, 12.08,
     '全市场快照用生产行情覆盖 push2test 的错误价格');
+  eq(calibratedRows.length, 2, '无有效价格和涨跌幅的非交易记录不进入快照统计');
+  const quoteRequest = snapshotRequestUrls.find((requestUrl) =>
+    requestUrl.pathname.endsWith('/api/qt/ulist.np/get'),
+  );
+  eq(quoteRequest && quoteRequest.searchParams.get('secids'), '0.301050,0.000001',
+    '生产报价只校准具有有效行情的证券');
   eq(snapshotRequestUrls.some((requestUrl) => requestUrl.pathname.endsWith('/api/qt/clist/get')), true,
     '全市场股票清单通过 clist 接口获取');
+  ok(snapshotRequestUrls.filter((requestUrl) =>
+    requestUrl.pathname.endsWith('/api/qt/clist/get'),
+  ).every((requestUrl) => requestUrl.hostname !== 'push2test.eastmoney.com'),
+  '全市场清单的首屏和分页均排除 push2test');
   eq(snapshotRequestUrls.some((requestUrl) =>
     requestUrl.pathname.endsWith('/api/qt/ulist.np/get') &&
     requestUrl.hostname !== 'push2test.eastmoney.com'), true,
@@ -2060,7 +2071,7 @@ async function testApiOffline() {
   }
   ok(incompleteSnapshotError instanceof A.ApiError &&
     incompleteSnapshotError.message.includes('生产行情报价不完整'),
-  '生产行情不完整时拒绝返回测试镜像报价');
+  '活跃证券生产报价不完整时拒绝返回部分快照');
 
   const savedWindowForProxy = globalThis.window;
   const originalProxyFetch = globalThis.fetch;
@@ -2217,6 +2228,37 @@ async function testApiOffline() {
   eq(recoveredRows.length, 101, '分页短暂失败后补拉成功并返回完整行情');
   eq(pageTwoAttempts, 5, '补拉只重试失败分页，不重复请求已成功分页');
 
+  const productionListRequests = [];
+  globalThis.fetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    productionListRequests.push(requestUrl);
+    const page = Number(requestUrl.searchParams.get('pn'));
+    const start = (page - 1) * 100;
+    const count = page === 1 ? 100 : 1;
+    return new Response(JSON.stringify({
+      data: {
+        total: 101,
+        diff: Array.from({ length: count }, (_, i) => ({ f12: String(start + i + 1) })),
+      },
+    }), { status: 200 });
+  };
+  let productionRows = [];
+  try {
+    productionRows = await A.fetchList('m:0+t:6', 'f12', {
+      pageSize: 100,
+      limit: 2,
+      retry: 0,
+      requireComplete: true,
+      mirrorPool: ['push2.eastmoney.com'],
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  eq(productionRows.length, 101, '指定生产镜像时仍完整获取所有分页');
+  eq(productionListRequests.length, 2, '生产清单同时请求首屏和第二页');
+  ok(productionListRequests.every((requestUrl) => requestUrl.hostname === 'push2.eastmoney.com'),
+    '生产镜像约束同时应用到首屏和后续分页');
+
   const minuteFetch = globalThis.fetch;
   let minuteUrl = '';
   globalThis.fetch = async (input) => {
@@ -2254,6 +2296,248 @@ async function testApiOffline() {
   ok(!E.isTradingDate(null, tradingDay), '缺少指数日 K 时不假定为交易日');
   ok(E.isTradingDate(null, tradingDay, '2026-10-26'), '精简缓存保留的交易日匹配当天');
   ok(!E.isTradingDate(null, tradingDay, '2026-10-23'), '精简缓存的旧交易日不能确认今天');
+}
+
+/* ============================================================
+   第 8.5 组：腾讯备用行情源 · 解析与自动降级（离线）
+   ============================================================ */
+
+async function testTencentOffline() {
+  const A = await import(url('api.js') + '?tencent-test');
+  const T = await import(url('tencent-source.js'));
+  describe('tencent-source.js · 纯解析函数');
+
+  eq(T.tencentSym('600519'), 'sh600519', '沪市代码 → sh 前缀');
+  eq(T.tencentSym('000001'), 'sz000001', '深市代码 → sz 前缀');
+  eq(T.tencentSym('sz300750'), 'sz300750', '已带前缀的符号原样返回');
+  eq(T.symFromSecid('1.000001'), 'sh000001', 'secid 1.x → sh');
+  eq(T.symFromSecid('0.399001'), 'sz399001', 'secid 0.x → sz');
+
+  const rankRow = T.rankRowToEastmoney({
+    code: 'sh600519', name: 'MOUTAI', zxj: '1500.00', zdf: '1.23', volume: '12000',
+    turnover: '180000', hsl: '0.5', pe_ttm: '20.5', lb: '1.1', zsz: '18000', ltsz: '15000',
+    pn: '0.05', zljlr: '1234',
+  });
+  eq(rankRow.f12, '600519', '榜单行映射 6 位代码');
+  eq(rankRow.f13, 1, '沪市榜单行 f13=1');
+  near(rankRow.f2, 1500, 1e-9, '榜单行现价 f2');
+  near(rankRow.f3, 1.23, 1e-9, '榜单行涨跌幅 f3');
+  near(rankRow.f6, 1.8e9, 1e-3, '榜单行成交额（万→元）');
+  near(rankRow.f20, 1.8e12, 1e-2, '榜单行总市值（亿→元）');
+  near(rankRow.f62, 1.234e7, 1e-3, '榜单行主力净流入（万→元）');
+  const suspendedRow = T.rankRowToEastmoney({ code: 'sz000002', name: 'XXX', zxj: '0', zdf: '0', state: 'S' });
+  eq(suspendedRow.f2, '-', '停牌/无价证券 f2 置为占位符');
+  eq(suspendedRow.f3, '-', '停牌/无价证券 f3 置为占位符');
+
+  const board = T.boardRowToEastmoney({
+    code: 'pt02041322', name: 'VPN', zxj: '1000', zdf: '2.5', zgb: '12/40', zljlr: '500', zdf_d5: '6.2',
+  }, 'concept');
+  eq(board.f12, 'pt02041322', '板块行保留 pt 代码');
+  eq(board.f104, 12, '板块行上涨家数 f104');
+  eq(board.f105, 28, '板块行下跌家数 f105=总数-上涨');
+  near(board.f62, 5e6, 1e-3, '板块行主力净流入（万→元）');
+  near(board.f109, 6.2, 1e-9, '板块行 5 日涨幅 f109');
+  ok(Number.isNaN(board.f160), '腾讯无 10 日涨幅 → f160 为 NaN（显示 --）');
+  eq(board._type, 'concept', '板块类型标记 concept');
+  eq(board._provider, 'tencent', '板块来源标记 tencent');
+
+  // qt.gtimg 行情行（88 段）
+  const makeQtParts = (p) => {
+    const parts = new Array(88).fill('');
+    parts[1] = p.name; parts[2] = p.code;
+    parts[3] = String(p.price); parts[4] = String(p.prevClose); parts[5] = String(p.open);
+    parts[6] = String(p.vol); parts[31] = String(+(p.price - p.prevClose).toFixed(2));
+    parts[32] = String(p.pct); parts[33] = String(p.high); parts[34] = String(p.low);
+    parts[37] = String(p.amtWan); parts[38] = String(p.hsl); parts[39] = String(p.pe);
+    parts[44] = String(p.ltsz); parts[45] = String(p.zsz); parts[46] = String(p.pb);
+    parts[49] = String(p.lb);
+    return parts;
+  };
+  const qtParts = makeQtParts({
+    name: 'MOUTAI', code: '600519', price: 1500, prevClose: 1490.5, open: 1495, vol: 12000,
+    pct: 0.64, high: 1505, low: 1490, amtWan: 180000, hsl: 0.5, pe: 20.5, ltsz: 15000,
+    zsz: 18000, pb: 2.3, lb: 1.1,
+  });
+  const q = T.parseQtQuote('sh600519', qtParts);
+  eq(q.f12, '600519', 'qt 行解析 6 位代码');
+  eq(q.f13, 1, 'qt 行沪市 f13=1');
+  near(q.f2, 1500, 1e-9, 'qt 行现价');
+  near(q.f3, 0.64, 1e-9, 'qt 行涨跌幅');
+  near(q.f4, 9.5, 1e-9, 'qt 行涨跌额');
+  near(q.f5, 12000, 1e-9, 'qt 行成交量（手）');
+  near(q.f6, 1.8e9, 1e-3, 'qt 行成交额（万→元）');
+  near(q.f15, 1505, 1e-9, 'qt 行最高价 f15');
+  near(q.f16, 1490, 1e-9, 'qt 行最低价 f16');
+  near(q.f17, 1495, 1e-9, 'qt 行今开 f17');
+  near(q.f18, 1490.5, 1e-9, 'qt 行昨收 f18');
+  near(q.f20, 1.8e12, 1e-2, 'qt 行总市值（亿→元）');
+  near(q.f21, 1.5e12, 1e-2, 'qt 行流通市值（亿→元）');
+  near(q.f23, 2.3, 1e-9, 'qt 行市净率 f23');
+  near(q.f9, 20.5, 1e-9, 'qt 行市盈率 f9');
+  near(q.f10, 1.1, 1e-9, 'qt 行量比 f10');
+  eq(T.parseQtQuote('sh600519', new Array(10).fill('')), null, 'qt 行字段不足时丢弃');
+  const qtMap = T.parseQtText(`v_sh600519="${qtParts.join('~')}";\nv_sh000001="bad~data";`);
+  eq(qtMap.size, 1, 'qt 文本只保留合法 6 位证券行');
+  ok(qtMap.has('600519'), 'qt 文本按 6 位代码入表');
+
+  const klineRows = T.parseTencentKlineRows([
+    ['2026-12-18', 1490, 1495, 1500, 1480, 1000, {}, 1.2, 150000.5],
+    ['2026-12-21', 1495, 1500, 1505, 1490, 1200, {}, 1.3, 180000],
+    ['bad', 1, 1, 1, 1, 1],
+  ]);
+  eq(klineRows.length, 2, '腾讯日 K 跳过非法行');
+  eq(klineRows[1], '2026-12-21,1495,1500,1505,1490,1200,1800000000', '腾讯日 K 映射为东财字符串行（成交额×1e4）');
+  const parsedK = A.parseKlines(klineRows);
+  eq(parsedK.n, 2, '腾讯日 K 可被 parseKlines 解析');
+  near(parsedK.amt[1], 1.8e9, 1e-3, '腾讯日 K 成交额单位与东财一致（元）');
+
+  const minuteKl = T.parseTencentMinute({
+    data: { sh600519: { data: { date: '20261221', data: ['0930 1500.00 100 150000', '0931 1502.00 250 375300'] } } },
+  }, 'sh600519');
+  eq(minuteKl.n, 2, '腾讯分时解析 2 根');
+  eq(minuteKl.dates[0], '2026-12-21 09:30', '腾讯分时空日期补全为 ISO');
+  near(minuteKl.vol[1], 150, 1e-9, '腾讯分时成交量取累计差分');
+  near(minuteKl.amt[1], 225300, 1e-3, '腾讯分时成交额取累计差分');
+  near(minuteKl.close[1], 1502, 1e-9, '腾讯分时价格');
+
+  /* ---------------- 自动降级链路（mock fetch，离线） ---------------- */
+
+  describe('api.js · 东财不可达时自动降级腾讯备用源');
+  const originalFetch = globalThis.fetch;
+  const emHostsSeen = [];
+  let txBoardCalls = 0;
+  const qtProfiles = {
+    sh600519: { name: 'MOUTAI', price: 1500, prevClose: 1490.5, open: 1495, vol: 12000, pct: 0.64, high: 1505, low: 1490, amtWan: 180000, hsl: 0.5, pe: 20.5, ltsz: 15000, zsz: 18000, pb: 2.3, lb: 1.1 },
+    sz000001: { name: 'PINGAN', price: 11.2, prevClose: 11.0, open: 11.05, vol: 50000, pct: 1.82, high: 11.3, low: 11.0, amtWan: 56000, hsl: 0.8, pe: 5.5, ltsz: 2000, zsz: 2200, pb: 0.6, lb: 1.0 },
+  };
+  const qtLineFor = (sym) => {
+    const prof = qtProfiles[sym] || { name: 'IDX', price: 3000, prevClose: 2990, open: 2995, vol: 1, pct: 0.33, high: 3010, low: 2980, amtWan: 1000, hsl: 0.1, pe: 10, ltsz: 1000, zsz: 1200, pb: 1.1, lb: 1.0 };
+    const parts = makeQtParts({ ...prof, code: sym.slice(2) });
+    return `v_${sym}="${parts.join('~')}";`;
+  };
+  const klineJson = JSON.stringify({
+    code: 0,
+    data: { sh600519: { qfqday: [
+      ['2026-12-18', 1490, 1495, 1500, 1480, 1000, {}, 1.2, 150000.5],
+      ['2026-12-21', 1495, 1500, 1505, 1490, 1200, {}, 1.3, 180000],
+    ] } },
+  });
+  const minuteJson = JSON.stringify({
+    code: 0,
+    data: { sh600519: { data: { date: '20261221', data: ['0930 1500.00 100 150000', '0931 1502.00 250 375300'] } } },
+  });
+  const mockTencentFetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    const host = requestUrl.hostname;
+    if (host.endsWith('eastmoney.com')) {
+      emHostsSeen.push(host);
+      throw new TypeError('Failed to fetch');
+    }
+    if (host === 'qt.gtimg.cn') {
+      const syms = requestUrl.pathname.replace(/^\/q=/, '').split(',');
+      return new Response(syms.map(qtLineFor).join('\n'), { status: 200 });
+    }
+    if (host === 'proxy.finance.qq.com' && requestUrl.pathname.endsWith('/rank/hs/getBoardRankList')) {
+      return new Response(JSON.stringify({ code: 0, data: { total: 2, rank_list: [
+        { code: 'sh600519', name: 'MOUTAI', zxj: '1500.00', zdf: '0.64', volume: '12000', turnover: '180000', hsl: '0.5', pe_ttm: '20.5', lb: '1.1', zsz: '18000', ltsz: '15000', pn: '2.3', zljlr: '1234' },
+        { code: 'sz000001', name: 'PINGAN', zxj: '11.20', zdf: '1.82', volume: '50000', turnover: '56000', hsl: '0.8', pe_ttm: '5.5', lb: '1.0', zsz: '2200', ltsz: '2000', pn: '0.6', zljlr: '222' },
+      ] } }), { status: 200 });
+    }
+    if (host === 'proxy.finance.qq.com' && requestUrl.pathname.endsWith('/rank/pt/getRank')) {
+      txBoardCalls++;
+      const type = requestUrl.searchParams.get('board_type');
+      const rec = type === 'hy2'
+        ? { code: 'pt01801125', name: 'BAIJIU', zxj: '1000', zdf: '1.5', zgb: '5/19', zljlr: '120', zdf_d5: '2.1' }
+        : { code: 'pt02041322', name: 'VPN', zxj: '900', zdf: '3.2', zgb: '10/20', zljlr: '300', zdf_d5: '4.4' };
+      return new Response(JSON.stringify({ code: 0, data: { total: 1, rank_list: [rec] } }), { status: 200 });
+    }
+    if (host === 'proxy.finance.qq.com' && requestUrl.pathname.endsWith('/newfqkline/get')) {
+      return new Response(klineJson, { status: 200 });
+    }
+    if (host === 'proxy.finance.qq.com' && requestUrl.pathname.endsWith('/minute/query')) {
+      return new Response(minuteJson, { status: 200 });
+    }
+    throw new Error('Unexpected request: ' + requestUrl.href);
+  };
+
+  globalThis.fetch = mockTencentFetch;
+  try {
+    A.resetSourceState();
+    eq(A.activeDataSource(), 'eastmoney', '降级前默认使用东财');
+
+    const snap = await A.fetchSnapshot({ fields: 'f2,f3,f12,f14' });
+    eq(snap.length, 2, '东财不可达时 fetchSnapshot 自动降级腾讯并返回全部证券');
+    eq(A.activeDataSource(), 'tencent', '快照降级后进入腾讯冷却期');
+    const moutai = snap.find((r) => r.f12 === '600519');
+    near(moutai.f2, 1500, 1e-9, '降级快照现价来自腾讯 qt');
+    near(moutai.f6, 1.8e9, 1e-3, '降级快照成交额来自腾讯 qt');
+    eq(moutai.f14, 'MOUTAI', '降级快照名称来自腾讯');
+    eq(emHostsSeen.length > 0, true, '降级前确认尝试过东财生产镜像');
+    eq(emHostsSeen.every((h) => h !== 'push2test.eastmoney.com'), true, '降级尝试不触碰 push2test 测试镜像');
+
+    const emCountAfterSnap = emHostsSeen.length;
+    const boards = await A.fetchBoards();
+    eq(boards.length, 2, '冷却期内 fetchBoards 直接走腾讯');
+    eq(boards.filter((b) => b._provider === 'tencent').length, 2, '降级板块带 tencent 来源标记');
+    eq(boards.some((b) => b.f12 === 'pt02041322' && b._type === 'concept'), true, '腾讯概念板块进入列表');
+    eq(boards.some((b) => b.f12 === 'pt01801125' && b._type === 'industry'), true, '腾讯行业板块进入列表');
+    eq(emHostsSeen.length, emCountAfterSnap, '冷却期内不再重复请求东财');
+    ok(txBoardCalls === 2, '腾讯板块榜单只请求 hy2 + gn 各一次');
+
+    const quotes = await A.fetchQuotes(['600519', '000001'], 'f2,f3,f12');
+    eq(quotes.length, 2, '冷却期内 fetchQuotes 走腾讯 qt');
+    const qPingan = quotes.find((r) => r.f12 === '000001');
+    near(qPingan.f2, 11.2, 1e-9, '腾讯报价现价');
+    near(qPingan.f18, 11.0, 1e-9, '腾讯报价昨收 f18');
+
+    const kl = await A.fetchKline('600519', 60);
+    eq(kl.n, 2, '冷却期内 fetchKline 走腾讯前复权日 K');
+    eq(kl.dates[kl.n - 1], '2026-12-21', '腾讯日 K 末根日期');
+
+    const mk = await A.fetchMinuteKline('600519');
+    eq(mk.n, 2, '冷却期内 fetchMinuteKline 走腾讯分时');
+
+    const idxs = await A.fetchIndexes();
+    eq(idxs.length, 5, '冷却期内 fetchIndexes 走腾讯 qt 指数');
+    eq(idxs.some((r) => r.f12 === '000001') && idxs.some((r) => r.f12 === '399001'),
+      true, '指数列表含上证/深证');
+
+    // 连续多次东财日 K 网络失败后整体降级
+    A.resetSourceState();
+    eq(A.activeDataSource(), 'eastmoney', '重置后恢复优先东财');
+    const failFetch = async (input) => {
+      const requestUrl = new URL(String(input));
+      if (requestUrl.hostname.endsWith('eastmoney.com')) return new Response('', { status: 503 });
+      return mockTencentFetch(input);
+    };
+    globalThis.fetch = failFetch;
+    for (let i = 0; i < 4; i++) {
+      const k = await A.fetchKline('600519', 60, { retry: 0 });
+      eq(k.n, 2, `第 ${i + 1} 次东财日 K 失败仍由腾讯兜底`);
+    }
+    eq(A.activeDataSource(), 'tencent', '东财日 K 连续 4 次失败后整体降级腾讯');
+
+    // 业务性错误不触发降级
+    A.resetSourceState();
+    globalThis.fetch = async (input) => {
+      const requestUrl = new URL(String(input));
+      if (requestUrl.pathname.endsWith('/api/qt/clist/get')) {
+        return new Response(JSON.stringify({ data: { total: 1, diff: [{ f12: '301050', f2: 21.49, f3: 0.28 }] } }), { status: 200 });
+      }
+      if (requestUrl.pathname.endsWith('/api/qt/ulist.np/get')) {
+        return new Response(JSON.stringify({ data: { diff: [] } }), { status: 200 });
+      }
+      return new Response('', { status: 500 });
+    };
+    let businessError = null;
+    try { await A.fetchSnapshot({ fields: 'f2,f3,f12' }); } catch (e) { businessError = e; }
+    ok(businessError instanceof A.ApiError && businessError.message.includes('生产行情报价不完整'),
+      '业务性报价不完整仍直接报错，不降级');
+    eq(A.activeDataSource(), 'eastmoney', '业务性拒绝后不标记东财不可用');
+  } finally {
+    globalThis.fetch = originalFetch;
+    A.resetSourceState();
+  }
 }
 
 /* ============================================================
@@ -2579,6 +2863,7 @@ async function main() {
     await testPlan();
     await testBacktest();
     await testApiOffline();
+    await testTencentOffline();
     if (live) { await testLive(); }
   } catch (e) {
     failed++;

@@ -1,8 +1,18 @@
 /* ============================================================
-   api.js — 东方财富公开行情接口封装
+   api.js — 行情数据层（主：东方财富；备用：腾讯，见 tencent-source.js）
    浏览器直连东财；本地 Node 服务提供受限同源转发兜底
    静态托管环境仍可在 fetch 失败时降级到 JSONP
+   东财生产接口整体不可用时（连接被重置 / 5xx），自动降级到腾讯行情源
    ============================================================ */
+
+import {
+  fetchTencentSnapshot, fetchTencentBoards, fetchTencentBoardConstituents,
+  fetchTencentQuotes, fetchTencentIndexes, fetchTencentKline, fetchTencentIndexKline,
+  fetchTencentMinute, fetchTencentServerClock, enrichTencentMembership,
+  parseTencentKlineRows,
+} from './tencent-source.js';
+
+export { enrichTencentMembership, parseTencentKlineRows };
 
 const HOST_PUSH = 'https://push2test.eastmoney.com';
 /*
@@ -23,8 +33,8 @@ const BASE = 'fltt=2&invt=2';
 
 /**
  * 可互换的 clist 行情镜像。
- * push2test 可用于拉取股票清单，但它的快照报价在部分深市股票上不准确；
- * f2/f3 等实时字段必须再用 PRODUCTION_MIRRORS 的 ulist 报价校准。
+ * 全市场快照必须使用 PRODUCTION_MIRRORS；push2test 的证券清单包含测试代码和错误映射。
+ * push2test 仍可供其它不参与全市场计算的列表接口故障转移使用。
  *
  * 【刻意排除 push2delay.eastmoney.com】它是延迟行情源，用于实盘交易会给出错误价格，
  * 宁可失败也不能用延迟数据下单。
@@ -51,7 +61,7 @@ const HOST_INDEX = HOST_QUOTE;
  *   1.push2his   ok=16/30 full=16
  *   6.push2his   ok=17/30 full=17
  * 单主机成功率约 55%，四主机轮转 + 每主机重试后综合成功率 ≈ 96%，足够冷启动使用。
- * 注意：这 4 个主机对 clist/ulist 全部失败，快照必须走 PUSH_MIRRORS（已分池）。
+ * 注意：这 4 个主机对 clist/ulist 全部失败；全市场清单必须走生产镜像池。
  * 不把 push2test 放进策略 K 线镜像池；详情图表可单独请求短窗口并做质量校验。
  */
 const HIS_MIRRORS = [
@@ -130,6 +140,46 @@ export function hostHealthSnapshot() {
     out.push({ host, score: s.score, cooling: isCooling(host) });
   }
   return out.sort((a, b) => b.score - a.score);
+}
+
+/* ---------------- 备用数据源（腾讯）降级状态 ---------------- */
+
+/**
+ * 东财生产行情不可用后进入冷却期：冷却期内直接走腾讯备用源，
+ * 避免每次请求都先撞一轮必死的东财镜像（既慢又会加重上游限流）。
+ * 冷却结束后重新优先尝试东财，成功即恢复正常。
+ */
+let eastmoneyDownUntil = 0;
+let klineEmFails = 0;   // 连续「东财日 K 全镜像失败」计数，达到阈值即整体降级
+const EASTMONEY_DOWN_MS = 3 * 60 * 1000;
+
+function emUsable() {
+  return Date.now() >= eastmoneyDownUntil;
+}
+function markEmDown() {
+  eastmoneyDownUntil = Date.now() + EASTMONEY_DOWN_MS;
+}
+function markEmUp() {
+  eastmoneyDownUntil = 0;
+}
+
+/** 仅「网络/HTTP 层失败」才降级；数据不完整等业务性拒绝保持原样报错 */
+function shouldFallbackToTencent(error) {
+  if (!error) return true;
+  if (error instanceof ApiError && (error.attempts || 0) > 0) return true;
+  return /Failed to fetch|NetworkError|请求超时|HTTP \d{3}|other side closed|ECONNRESET|ECONNREFUSED/i
+    .test(String(error && error.message || ''));
+}
+
+/** 测试用：重置降级状态 */
+export function resetSourceState() {
+  eastmoneyDownUntil = 0;
+  klineEmFails = 0;
+}
+
+/** 当前生效的行情源：'eastmoney' | 'tencent' */
+export function activeDataSource() {
+  return emUsable() ? 'eastmoney' : 'tencent';
 }
 
 /**
@@ -428,7 +478,7 @@ export function withProgress(tasks, limit, onProgress) {
  * 抓取 clist 列表（单页硬上限 100，必须分页）。
  * @param {string} fs   板块范围
  * @param {string} fields 字段串
- * @param {object} opt  { pages, limit, onPage, pageSize, sortField }
+ * @param {object} opt  { pages, limit, onPage, pageSize, sortField, mirrorPool }
  * @returns {Promise<Array>}
  */
 export async function fetchList(fs, fields, opt = {}) {
@@ -445,6 +495,7 @@ export async function fetchList(fs, fields, opt = {}) {
     first = await getJSON(firstUrl, {
       timeout: opt.timeout || 12000,
       retry: opt.retry,
+      mirrorPool: opt.mirrorPool,
     });
   } catch (error) {
     if (opt.retry !== undefined) throw error;
@@ -453,6 +504,7 @@ export async function fetchList(fs, fields, opt = {}) {
       first = await getJSON(firstUrl, {
         timeout: opt.timeout || 12000,
         retry: DEFAULT_RETRY + 1,
+        mirrorPool: opt.mirrorPool,
       });
     } catch (retryError) {
       throw mergeAttemptErrors(error, retryError);
@@ -476,6 +528,7 @@ export async function fetchList(fs, fields, opt = {}) {
       const j = await getJSON(url, {
         timeout: opt.timeout || 12000,
         retry,
+        mirrorPool: opt.mirrorPool,
       });
       const d = j && j.data;
       if (!d) throw new ApiError('分页响应无数据', url);
@@ -564,8 +617,34 @@ export async function fetchList(fs, fields, opt = {}) {
   return uniq;
 }
 
-/** 全市场快照；test 清单的实时字段必须由生产行情镜像覆盖后才能参与计算。 */
+/**
+ * 全市场快照（对外入口）。
+ * 优先东财生产镜像；东财整体不可达时自动降级到腾讯备用源，
+ * 数据不完整等业务性拒绝（非网络故障）仍然直接报错。
+ */
 export async function fetchSnapshot(opt = {}) {
+  if (!emUsable()) return fetchTencentSnapshot(opt);
+  try {
+    const rows = await fetchSnapshotEastmoney(opt);
+    markEmUp();
+    return rows;
+  } catch (error) {
+    if (!shouldFallbackToTencent(error)) throw error;
+    markEmDown();
+    try {
+      return await fetchTencentSnapshot(opt);
+    } catch (txError) {
+      throw new ApiError(
+        `东财与备用行情源（腾讯）均不可用：${txError && txError.message ? txError.message : txError}`,
+        error.url,
+        { attempts: error.attempts, fallbackAttempted: true, cause: txError, host: error.host },
+      );
+    }
+  }
+}
+
+/** 东财全市场快照；test 清单的实时字段必须由生产行情镜像覆盖后才能参与计算。 */
+async function fetchSnapshotEastmoney(opt = {}) {
   const fields = opt.fields || F_SNAP_FULL;
   const rows = await fetchList(FS_ALL, fields, {
     limit: opt.limit || 6,
@@ -573,26 +652,56 @@ export async function fetchSnapshot(opt = {}) {
     timeout: opt.timeout,
     sortField: 'f12',
     requireComplete: true,
+    mirrorPool: PRODUCTION_MIRRORS,
   });
   if (!rows.length) return rows;
 
-  const quotes = await fetchQuotes(rows.map((row) => row.f12), fields, {
+  const quoteCandidates = rows.filter((row) =>
+    typeof row.f2 === 'number' && Number.isFinite(row.f2) && row.f2 > 0 &&
+    typeof row.f3 === 'number' && Number.isFinite(row.f3),
+  );
+  if (!quoteCandidates.length) {
+    throw new ApiError('生产行情清单中没有可用的价格和涨跌幅', `${HOST_QUOTE}/api/qt/clist/get`);
+  }
+
+  const quotes = await fetchQuotes(quoteCandidates.map((row) => row.f12), fields, {
     limit: opt.limit || 6,
     onProgress: opt.onQuoteProgress,
   });
   const quoteByCode = new Map(quotes.map((quote) => [String(quote.f12), quote]));
-  const missing = rows.filter((row) => !quoteByCode.has(String(row.f12)));
+  const missing = quoteCandidates.filter((row) => !quoteByCode.has(String(row.f12)));
   if (missing.length) {
     throw new ApiError(
-      `生产行情报价不完整：已校准 ${quoteByCode.size}/${rows.length} 只，缺少 ${missing.length} 只；已拒绝使用测试镜像报价`,
+      `生产行情报价不完整：已校准 ${quoteByCode.size}/${quoteCandidates.length} 只有效行情，缺少 ${missing.length} 只；已拒绝使用不完整数据`,
       `${HOST_QUOTE}/api/qt/ulist.np/get`,
     );
   }
-  return rows.map((row) => ({ ...row, ...quoteByCode.get(String(row.f12)) }));
+  return quoteCandidates.map((row) => ({ ...row, ...quoteByCode.get(String(row.f12)) }));
 }
 
-/** 板块列表（概念 + 行业合并） */
+/** 板块列表（概念 + 行业合并）；东财不可用时降级到腾讯板块 */
 export async function fetchBoards(opt = {}) {
+  if (!emUsable()) return fetchTencentBoards(opt);
+  try {
+    const boards = await fetchBoardsEastmoney(opt);
+    markEmUp();
+    return boards;
+  } catch (error) {
+    if (!shouldFallbackToTencent(error)) throw error;
+    markEmDown();
+    try {
+      return await fetchTencentBoards(opt);
+    } catch (txError) {
+      throw new ApiError(
+        `东财与备用行情源（腾讯）均不可用：${txError && txError.message ? txError.message : txError}`,
+        error.url,
+        { attempts: error.attempts, fallbackAttempted: true, cause: txError, host: error.host },
+      );
+    }
+  }
+}
+
+async function fetchBoardsEastmoney(opt = {}) {
   const limit = opt.limit || 6;
   const [concepts, industries] = await Promise.all([
     fetchList(FS_CONCEPT, F_BOARD, { limit, onPage: opt.onPage }),
@@ -602,9 +711,10 @@ export async function fetchBoards(opt = {}) {
   return [...tag(concepts, 'concept'), ...tag(industries, 'industry')];
 }
 
-/** 按东方财富板块代码获取其成分股，首屏即按成交额排序。 */
+/** 按板块代码获取其成分股，首屏即按成交额排序。BK 开头走东财，pt 开头走腾讯备用源。 */
 export function fetchBoardConstituents(boardCode, opt = {}) {
   const code = String(boardCode || '').trim();
+  if (/^pt[0-9A-Za-z]+$/.test(code)) return fetchTencentBoardConstituents(code, opt);
   if (!/^BK\d{4,6}$/.test(code)) throw new TypeError('无效板块代码');
   return fetchList(`b:${code}`, opt.fields || F_SNAP_LITE, {
     pages: 1,
@@ -636,6 +746,11 @@ export function secidOf(code) {
 export async function fetchQuotes(codes, fields = F_SNAP_LITE, opt = {}) {
   const list = Array.from(new Set(codes.map(String)));
   if (!list.length) return [];
+
+  if (!emUsable()) {
+    const txMap = await fetchTencentQuotes(list, fields, { limit: opt.limit || 5 });
+    return list.filter((code) => txMap.has(code)).map((code) => txMap.get(code));
+  }
 
   const quoteByCode = new Map();
   let pending = list;
@@ -670,18 +785,45 @@ export async function fetchQuotes(codes, fields = F_SNAP_LITE, opt = {}) {
     pending = pending.filter((code) => !quoteByCode.has(code));
   }
 
+  // 东财多轮补拉后仍有缺口（接口整体不可达 / 限流）→ 用腾讯 qt.gtimg 补齐
+  if (pending.length) {
+    try {
+      const txMap = await fetchTencentQuotes(pending, fields, { limit: opt.limit || 5 });
+      for (const code of pending) {
+        const row = txMap.get(code);
+        if (row) quoteByCode.set(code, row);
+      }
+    } catch (e) { /* 备用源也失败时按原样返回已有结果 */ }
+  }
+
   return list.filter((code) => quoteByCode.has(code)).map((code) => quoteByCode.get(code));
 }
 
 /** 指数行情 */
 export async function fetchIndexes() {
-  const secids = '1.000001,0.399001,0.399006,1.000688,0.399905';
-  const url = `${HOST_INDEX}/api/qt/ulist.np/get?${BASE}&secids=${secids}` +
-    `&fields=f2,f3,f4,f12,f14,f15,f16,f17,f18`;
-  const j = await getJSON(url, { timeout: 8000, mirrorPool: PRODUCTION_MIRRORS });
-  const d = j && j.data;
-  if (!d || !d.diff) return [];
-  return Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
+  if (!emUsable()) return fetchTencentIndexes();
+  try {
+    const secids = '1.000001,0.399001,0.399006,1.000688,0.399905';
+    const url = `${HOST_INDEX}/api/qt/ulist.np/get?${BASE}&secids=${secids}` +
+      `&fields=f2,f3,f4,f12,f14,f15,f16,f17,f18`;
+    const j = await getJSON(url, { timeout: 8000, mirrorPool: PRODUCTION_MIRRORS });
+    const d = j && j.data;
+    if (!d || !d.diff) return [];
+    markEmUp();
+    return Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
+  } catch (error) {
+    if (!shouldFallbackToTencent(error)) throw error;
+    markEmDown();
+    try {
+      return await fetchTencentIndexes();
+    } catch (txError) {
+      throw new ApiError(
+        `东财与备用行情源（腾讯）均不可用：${txError && txError.message ? txError.message : txError}`,
+        error.url,
+        { attempts: error.attempts, fallbackAttempted: true, cause: txError, host: error.host },
+      );
+    }
+  }
 }
 
 /* ---------------- K 线 ---------------- */
@@ -692,18 +834,43 @@ export async function fetchIndexes() {
  * @returns {Promise<{dates:number[], open:number[], close:number[], high:number[], low:number[], vol:number[], amt:number[]}>}
  */
 export async function fetchKline(code, lmt = 120, opt = {}) {
+  if (!emUsable()) {
+    const arr = await fetchTencentKline(code, lmt, opt);
+    const kl = parseKlines(parseTencentKlineRows(arr));
+    if (!kl.n) throw new ApiError('备用日 K 无数据', 'tencent:newfqkline');
+    return kl;
+  }
   const secid = secidOf(code);
   const url = dailyKlineUrl(HOST_HIS, secid, lmt);
-  const j = await getJSON(url, {
-    timeout: opt.timeout || 12000,
-    retry: opt.retry ?? 4,
-    jsonp: opt.jsonp,
-  });
-  const d = j && j.data;
-  if (!d || !Array.isArray(d.klines) || !d.klines.length) {
-    throw new ApiError('无 K 线数据', url);
+  let emError = null;
+  try {
+    const j = await getJSON(url, {
+      timeout: opt.timeout || 12000,
+      retry: opt.retry ?? 4,
+      jsonp: opt.jsonp,
+    });
+    const d = j && j.data;
+    if (!d || !Array.isArray(d.klines) || !d.klines.length) {
+      throw new ApiError('无 K 线数据', url);
+    }
+    klineEmFails = 0;
+    return parseKlines(d.klines);
+  } catch (error) {
+    emError = error;
+    if (error instanceof ApiError && (error.attempts || 0) > 0) {
+      klineEmFails++;
+      if (klineEmFails >= 4) markEmDown();
+    }
   }
-  return parseKlines(d.klines);
+  // 东财日 K 失败 → 腾讯前复权日 K 兜底（同口径：开收高低、手、元）
+  try {
+    const arr = await fetchTencentKline(code, lmt, opt);
+    const kl = parseKlines(parseTencentKlineRows(arr));
+    if (!kl.n) throw new Error('腾讯日 K 为空');
+    return kl;
+  } catch (txError) {
+    throw emError || txError;
+  }
 }
 
 /**
@@ -755,16 +922,27 @@ function dailyKlineUrl(host, secid, lmt) {
 
 /** 拉取最近交易日的 1 分钟 K 线，用于股票详情里的盘中分时图。 */
 export async function fetchMinuteKline(code, opt = {}) {
+  if (!emUsable()) return fetchTencentMinute(code, opt);
   const secid = secidOf(code);
   const url =
     `${HOST_HIS}/api/qt/stock/kline/get?secid=${secid}&klt=1&fqt=1` +
     `&lmt=240&end=20500101&fields1=f1,f2&fields2=${F_KLINE}`;
-  const j = await getJSON(url, { timeout: opt.timeout || 8000, retry: opt.retry ?? 1 });
-  const d = j && j.data;
-  if (!d || !Array.isArray(d.klines) || !d.klines.length) {
-    throw new ApiError('无分钟 K 线数据', url);
+  let emError = null;
+  try {
+    const j = await getJSON(url, { timeout: opt.timeout || 8000, retry: opt.retry ?? 1 });
+    const d = j && j.data;
+    if (!d || !Array.isArray(d.klines) || !d.klines.length) {
+      throw new ApiError('无分钟 K 线数据', url);
+    }
+    return parseKlines(d.klines);
+  } catch (error) {
+    emError = error;
   }
-  return parseKlines(d.klines);
+  try {
+    return await fetchTencentMinute(code, opt);
+  } catch (txError) {
+    throw emError || txError;
+  }
 }
 
 /**
@@ -853,6 +1031,10 @@ export function parseKlines(klines) {
  * 且偶发「连续两次整轮全失败」，所以这里给到 8 次尝试（两个完整轮转）。
  */
 export async function fetchIndexKline(secid = '1.000001', lmt = 250, opt = {}) {
+  if (!emUsable()) {
+    const arr = await fetchTencentIndexKline(secid, lmt, opt);
+    return parseKlines(parseTencentKlineRows(arr));
+  }
   const url =
     `${HOST_HIS}/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1` +
     `&lmt=${lmt}&end=20500101&fields1=f1,f2&fields2=${F_KLINE}`;
@@ -865,13 +1047,22 @@ export async function fetchIndexKline(secid = '1.000001', lmt = 250, opt = {}) {
       if (!d || !Array.isArray(d.klines) || !d.klines.length) {
         throw new ApiError('无指数 K 线', url);
       }
+      markEmUp();
       return parseKlines(d.klines);
     } catch (e) {
       lastErr = e;
       if (i < tries - 1) await sleep(400 + i * 600);
     }
   }
-  throw lastErr || new ApiError('无指数 K 线', url);
+  if (shouldFallbackToTencent(lastErr)) markEmDown();
+  try {
+    const arr = await fetchTencentIndexKline(secid, lmt, opt);
+    const kl = parseKlines(parseTencentKlineRows(arr));
+    if (!kl.n) throw new Error('腾讯指数日 K 为空');
+    return kl;
+  } catch (txError) {
+    throw lastErr || txError;
+  }
 }
 
 /**
@@ -966,17 +1157,22 @@ export async function fetchLimitPool(kind = 'up', dateStr = ymd()) {
  * @returns {Promise<{hhmm:string, dateStr:string, ts:number}|null>}
  */
 export async function fetchServerClock() {
-  const url =
-    `${HOST_HIS}/api/qt/stock/trends2/get?secid=1.000001&ndays=1&iscr=0` +
-    `&fields1=f1,f2,f3,f4&fields2=f51,f53,f56,f58`;
+  if (emUsable()) {
+    const url =
+      `${HOST_HIS}/api/qt/stock/trends2/get?secid=1.000001&ndays=1&iscr=0` +
+      `&fields1=f1,f2,f3,f4&fields2=f51,f53,f56,f58`;
+    try {
+      const j = await getJSON(url, { timeout: 6000, retry: 1, jsonp: false });
+      const tr = j && j.data && j.data.trends;
+      if (Array.isArray(tr) && tr.length) {
+        const last = tr[tr.length - 1].split(',')[0]; // "2026-10-26 14:55"
+        const m = last.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})$/);
+        if (m) return { dateStr: m[1], hhmm: `${m[2]}:${m[3]}`, ts: Date.now() };
+      }
+    } catch (e) { /* 降级到腾讯分时时间 */ }
+  }
   try {
-    const j = await getJSON(url, { timeout: 6000, retry: 1, jsonp: false });
-    const tr = j && j.data && j.data.trends;
-    if (!Array.isArray(tr) || !tr.length) return null;
-    const last = tr[tr.length - 1].split(',')[0]; // "2026-10-26 14:55"
-    const m = last.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})$/);
-    if (!m) return null;
-    return { dateStr: m[1], hhmm: `${m[2]}:${m[3]}`, ts: Date.now() };
+    return await fetchTencentServerClock();
   } catch (e) {
     return null;
   }

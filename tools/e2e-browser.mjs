@@ -736,7 +736,13 @@ async function main() {
               result: {
                 market: { score: 50, level, dims },
                 level,
-                plan: { items: [], totalAmount: 0, cashLeft: 50000, perStockBudget: 10000 },
+                plan: {
+                  items: [{
+                    name: '测试股', code: '600001', bid: 10, shares: 100,
+                    stop: 9, tp1: 11, tp2: 12,
+                  }],
+                  totalAmount: 1000, cashLeft: 49000, perStockBudget: 10000,
+                },
                 poolStats: { output: 1 },
                 capital: 50000,
                 qualifiedCount: 1,
@@ -748,10 +754,13 @@ async function main() {
             return {
               warning: (root.querySelector('.err-box') || {}).textContent || '',
               hasResult: !!root.querySelector('.card'),
+              copyDisabled: !!root.querySelector('.today-plan button[disabled]'),
             };
           });
           ok('刷新失败时保留旧结果并显示持续警告',
-            staleDataNotice.warning.includes('仍显示上次数据') && staleDataNotice.hasResult,
+            staleDataNotice.warning.includes('仍显示上次数据') &&
+              staleDataNotice.warning.includes('复制下单清单已停用') &&
+              staleDataNotice.hasResult && staleDataNotice.copyDisabled,
             JSON.stringify(staleDataNotice));
         }
       }

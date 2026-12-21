@@ -10,6 +10,11 @@ import { drawDimBars, drawKline } from '../charts.js';
 import { buildCopyText } from '../plan.js';
 import { TAIL_WINDOW_TEXT } from '../constants.js';
 
+/** 数据来源展示名：主源东方财富，降级时显示腾讯备用源 */
+function dataSourceLabel(result) {
+  return result && result.dataSource === 'tencent' ? '腾讯行情（备用源）' : '东方财富';
+}
+
 const IDX_NAMES = {
   '000001': '上证指数',
   '399001': '深证成指',
@@ -156,7 +161,7 @@ function renderAdvice(result) {
 }
 
 /** 今日计划摘要（带复制按钮） */
-function renderPlanSummary(result) {
+function renderPlanSummary(result, stale = false) {
   const plan = result.plan;
   if (!plan.items || !plan.items.length) {
     return el('div', { class: 'card today-plan' }, [
@@ -203,7 +208,9 @@ function renderPlanSummary(result) {
   card.append(el('div', { class: 'pick-actions' }, [
     el('button', {
       class: 'btn btn-primary btn-sm',
-      text: '复制下单清单',
+      text: stale ? '刷新成功后可复制清单' : '复制下单清单',
+      disabled: stale ? 'disabled' : null,
+      title: stale ? '行情刷新失败，请先成功刷新数据' : null,
       onclick: async () => {
         const txt = buildCopyText(plan, {
           date: result.dateStr,
@@ -313,13 +320,13 @@ export function renderToday(root, ctx) {
   if (ctx.error) {
     root.append(el('div', {
       class: 'err-box today-error',
-      text: `${ctx.error} 当前仍显示上次数据，请确认数据时间后再使用。`,
+      text: `${ctx.error} 当前仍显示上次数据；刷新成功前请勿使用旧买入计划，复制下单清单已停用。`,
     }));
   }
 
   root.append(renderMarketCard(r, ctx.indexes));
   root.append(renderAdvice(r));
-  root.append(renderPlanSummary(r));
+  root.append(renderPlanSummary(r, !!ctx.error));
 
   const ml = renderMainlineBrief(r);
   if (ml) root.append(ml);
@@ -379,7 +386,7 @@ export function getTodayDataStatus(result, phase, now = Date.now()) {
   }
 
   return {
-    updatedText: `数据更新于 ${time} · 数据来源：东方财富`,
+    updatedText: `数据更新于 ${time} · 数据来源：${dataSourceLabel(result)}`,
     notice,
     noticeType,
     stale,

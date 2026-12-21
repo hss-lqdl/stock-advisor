@@ -522,7 +522,7 @@ export async function renderSettings(root, ctx) {
     style: { fontSize: '12.5px', lineHeight: '1.8', color: 'var(--txt-2)' },
     html:
       '<b>A股每日买入计划</b> · 版本 1.0<br>' +
-      '数据来源：东方财富公开行情接口<br>' +
+      '数据来源：东方财富公开行情接口（主）；不可用时自动切换腾讯行情备用源<br>' +
       '运行方式：本地 PWA，数据全部存在手机本地（IndexedDB），不上传任何信息<br>' +
       '分析范围：沪深 A 股（剔除 ST、退市、停牌、低流动性、创业板），总市值 20 亿–800 亿<br>' +
       '选股策略：' + esc(stratNames) + ' —— ' +

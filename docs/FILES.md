@@ -87,7 +87,8 @@ and `.server_url` are local/ignored artifacts; they are not release files.
 | `docs/DEPLOY.md` | GitHub Pages 部署、日常更新与排错 |
 | `docs/FILES.md` | 本文件：仓库文件地图 |
 | `web/` | 可独立托管的静态 PWA；不需要构建步骤 |
-| `web/js/api.js` | 行情请求、重试、分页与数据解析 |
+| `web/js/api.js` | 行情请求、重试、分页与数据解析；东财不可达时自动降级备用源 |
+| `web/js/tencent-source.js` | 腾讯行情备用源（快照 / 板块 / 日 K / 分时）与板块归属回填 |
 | `web/js/store.js` | IndexedDB 持久化 |
 | `web/js/engine.js` | 行情加载、股票池与分析流程 |
 | `web/js/main.js` | 应用状态、启动、刷新、页面编排 |

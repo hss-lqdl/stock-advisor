@@ -4,7 +4,8 @@
 
 import {
   fetchSnapshot, fetchBoards, fetchBoardConstituents, fetchIndexKline, fetchLimitPool,
-  fetchQuotes, fetchKlines, ymd, klineQuality, F_SNAP_LITE,
+  fetchQuotes, fetchKlines, ymd, klineQuality, F_SNAP_LITE, enrichTencentMembership,
+  activeDataSource,
 } from './api.js';
 import {
   buildUniverse, normalizeStock, poolToMap, limitPrices, cloneStats,
@@ -143,6 +144,24 @@ export async function loadAll(opt = {}) {
   ]);
   onProgress({ phase: 'index', pct: 64, text: '指数与涨跌停数据就绪' });
 
+  // 3.5 备用行情源（腾讯）：快照行不带板块归属字段（f100/f103），
+  //     需从板块成分股反查回填，否则主线门槛匹配不到任何个股。
+  if (boards.some((b) => b && b._provider === 'tencent')) {
+    const previewCfg = resolveFilterConfig(settings.filterConfig, settings);
+    const previewMl = analyzeMainline(boards, previewCfg.mainline);
+    onProgress({ phase: 'membership', pct: 65, text: '补全个股所属板块（备用行情源）…' });
+    try {
+      await enrichTencentMembership(rows, boards, previewMl, {
+        limit: 6,
+        onProgress: (done, total) => {
+          onProgress({ phase: 'membership', pct: 65, text: `补全个股所属板块 ${done}/${total}` });
+        },
+      });
+    } catch (error) {
+      console.warn('备用行情源板块归属补全失败', error);
+    }
+  }
+
   // 4. 建池（基础过滤条件由设置里的 filterConfig 决定）
   const { pool, stats, budgetPerStock, filterConfig } = buildUniverse(rows, settings);
   onProgress({ phase: 'pool', pct: 66, text: `股票池 ${pool.length} 只` });
@@ -261,6 +280,7 @@ export async function loadAll(opt = {}) {
     dtPool,
     klines: cached,
     settings,
+    dataSource: activeDataSource(),
     loadedAt: Date.now(),
     elapsed: Date.now() - t0,
   };
@@ -336,7 +356,7 @@ export async function refreshPoolOnly(state, opt = {}) {
 
   onProgress({ phase: 'done', pct: 100, text: '行情刷新完成' });
 
-  return { ...state, pool: nextPool, dateStr, refreshedAt: Date.now() };
+  return { ...state, pool: nextPool, dateStr, refreshedAt: Date.now(), dataSource: activeDataSource() };
 }
 
 /* ---------------- 计算 ---------------- */
@@ -512,6 +532,7 @@ export function analyze(state, opt = {}) {
     capital,
     loadedAt: state.loadedAt,
     refreshedAt: state.refreshedAt || state.loadedAt,
+    dataSource: state.dataSource || activeDataSource(),
   };
 }
 

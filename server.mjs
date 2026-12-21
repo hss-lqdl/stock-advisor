@@ -42,6 +42,24 @@ const EASTMONEY_HOSTS = new Set([
   'push2ex.eastmoney.com',
 ]);
 
+/** 同源转发白名单：东财行情接口 + 腾讯备用行情接口（只允许固定路径前缀） */
+function isAllowedUpstream(target) {
+  if (target.protocol !== 'https:') return false;
+  if (target.port && target.port !== '443') return false;
+  if (target.username || target.password) return false;
+  if (EASTMONEY_HOSTS.has(target.hostname)) {
+    return target.pathname.startsWith('/api/qt/');
+  }
+  if (target.hostname === 'proxy.finance.qq.com') {
+    return target.pathname.startsWith('/cgi/cgi-bin/rank/') ||
+      target.pathname.startsWith('/ifzqgtimg/appstock/app/');
+  }
+  if (target.hostname === 'qt.gtimg.cn') {
+    return target.pathname.startsWith('/q=');
+  }
+  return false;
+}
+
 /* ---------------- MIME ---------------- */
 
 const MIME = {
@@ -229,31 +247,32 @@ async function proxyEastmoney(reqUrl, res) {
     target = new URL(requestUrl.searchParams.get('url') || '');
   } catch (error) {
     res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Invalid Eastmoney URL' }));
+    res.end(JSON.stringify({ error: 'Invalid upstream URL' }));
     return;
   }
 
-  if (target.protocol !== 'https:' ||
-      !EASTMONEY_HOSTS.has(target.hostname) ||
-      (target.port && target.port !== '443') ||
-      target.username ||
-      target.password ||
-      !target.pathname.startsWith('/api/qt/')) {
+  if (!isAllowedUpstream(target)) {
     res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Eastmoney endpoint is not allowed' }));
+    res.end(JSON.stringify({ error: 'Upstream endpoint is not allowed' }));
     return;
   }
 
   try {
+    const headers = { Accept: 'application/json, text/plain, */*' };
+    // 腾讯行情只接受带 Referer/UA 的来源，本地转发时补上（不转发客户端 Cookie）
+    if (target.hostname === 'proxy.finance.qq.com' || target.hostname === 'qt.gtimg.cn') {
+      headers.Referer = 'https://gu.qq.com/';
+      headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+    }
     const upstream = await fetch(target.href, {
       signal: AbortSignal.timeout(12000),
       redirect: 'error',
-      headers: { Accept: 'application/json, text/plain, */*' },
+      headers,
     });
     const body = Buffer.from(await upstream.arrayBuffer());
     if (body.length > 8 * 1024 * 1024) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Eastmoney response is too large' }));
+      res.end(JSON.stringify({ error: 'Upstream response is too large' }));
       return;
     }
 
@@ -267,7 +286,7 @@ async function proxyEastmoney(reqUrl, res) {
   } catch (error) {
     console.error('[行情转发失败]', target.hostname, error.message);
     res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Eastmoney request failed' }));
+    res.end(JSON.stringify({ error: 'Upstream request failed' }));
   }
 }
 

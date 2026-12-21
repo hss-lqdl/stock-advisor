@@ -184,6 +184,7 @@ function saveSlim() {
       capital: r.capital,
       loadedAt: r.loadedAt,
       refreshedAt: r.refreshedAt,
+      dataSource: r.dataSource,
       indexDate: S.indexDate,
       picks: (r.picks || []).slice(0, 60).map((x) => ({
         code: x.code, name: x.name, score: x.score, factors: x.factors,
@@ -630,7 +631,12 @@ async function openStock(code) {
   }
 
   // 买入计划
-  if (planItem) {
+  if (planItem && S.error) {
+    node.append(el('div', {
+      class: 'err-box mt14',
+      text: '行情刷新失败，当前买入计划来自上次成功数据；刷新成功前不可复制或使用。',
+    }));
+  } else if (planItem) {
     node.append(el('div', { class: 'sec-title mt14', text: '今日买入计划' }));
     const g = el('div', { class: 'pick-grid' });
     const rows = [
