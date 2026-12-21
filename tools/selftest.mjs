@@ -2538,6 +2538,65 @@ async function testTencentOffline() {
     globalThis.fetch = originalFetch;
     A.resetSourceState();
   }
+
+  describe('板块成分缓存与东财冷却持久化');
+  let memberCalls = 0;
+  const countingFetch = async (input) => {
+    const requestUrl = new URL(String(input));
+    if (requestUrl.hostname === 'proxy.finance.qq.com' && requestUrl.pathname.endsWith('/rank/hs/getBoardRankList')) memberCalls++;
+    return mockTencentFetch(input);
+  };
+  globalThis.fetch = countingFetch;
+  try {
+    T.clearTencentCache();
+    const c1 = await T.fetchTencentBoardConstituents('pt02041322');
+    const c2 = await T.fetchTencentBoardConstituents('pt02041322');
+    eq(c1.length, 2, '首次获取板块成分');
+    eq(c2.length, 2, '缓存命中仍返回完整板块成分');
+    eq(memberCalls, 1, '同一板块成分 60 秒内只拉取一次');
+    T.clearTencentCache();
+    await T.fetchTencentBoardConstituents('pt02041322');
+    eq(memberCalls, 2, 'clearTencentCache 后重新拉取');
+  } finally {
+    T.clearTencentCache();
+    globalThis.fetch = originalFetch;
+  }
+
+  // 东财冷却持久化：刷新页面（重新加载模块）后仍在冷却期内，直接走腾讯，不再探测东财
+  const store = new Map();
+  const originalLS = globalThis.localStorage;
+  try {
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    const A2 = await import(url('api.js') + '?em-persist');
+    let emProbe = 0;
+    globalThis.fetch = async (input) => {
+      const ru = new URL(String(input));
+      if (ru.hostname.endsWith('eastmoney.com')) { emProbe++; throw new TypeError('Failed to fetch'); }
+      return mockTencentFetch(input);
+    };
+    A2.resetSourceState();
+    const s1 = await A2.fetchSnapshot({ fields: 'f2,f3,f12,f14' });
+    eq(s1.length, 2, '首次加载东财失败降级腾讯');
+    ok(emProbe > 0 && store.has('sa_em_down_until'), '东财冷却截止时间写入 localStorage');
+    const A3 = await import(url('api.js') + '?em-persist-reload');
+    eq(A2.activeDataSource(), 'tencent', '降级后进入腾讯冷却');
+    eq(A3.activeDataSource(), 'tencent', '重新加载模块（刷新页面）后冷却状态保留');
+    const probesBefore = emProbe;
+    const s2 = await A3.fetchSnapshot({ fields: 'f2,f3,f12,f14' });
+    eq(s2.length, 2, '刷新后快照直接走腾讯');
+    eq(emProbe, probesBefore, '冷却期内刷新不再探测东财');
+    A3.resetSourceState();
+    eq(A3.activeDataSource(), 'eastmoney', 'resetSourceState 清除持久化冷却');
+    ok(!store.has('sa_em_down_until'), 'resetSourceState 移除 localStorage 冷却记录');
+  } finally {
+    if (originalLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = originalLS;
+    globalThis.fetch = originalFetch;
+  }
 }
 
 /* ============================================================
@@ -2615,9 +2674,10 @@ async function testRelayOffline() {
     eq((await R.relayCandidates(target, () => false)).length, 0, '不在白名单的上游不生成转发地址');
 
     // 私有地址下腾讯接口直连失败（CORS）→ 自动走同源转发
+    let directProxyHits = 0;
     globalThis.fetch = async (input) => {
       const u = new URL(String(input));
-      if (u.hostname === 'proxy.finance.qq.com') throw new TypeError('Failed to fetch');
+      if (u.hostname === 'proxy.finance.qq.com') { directProxyHits++; throw new TypeError('Failed to fetch'); }
       if (u.pathname === '/__api/eastmoney') {
         const inner = new URL(u.searchParams.get('url'));
         if (inner.pathname.endsWith('/pt/getRank')) {
@@ -2634,6 +2694,39 @@ async function testRelayOffline() {
     eq(boards.length, 2, '腾讯接口直连失败（CORS）时自动经同源转发获取板块');
     ok(boards.some((b) => b.f12 === 'pt02041322') && boards.some((b) => b.f12 === 'pt01801125'),
       '转发返回的板块正确解析');
+    eq(directProxyHits, 0, '有转发候选时 proxy.finance.qq.com 不再先撞必败的直连');
+
+    // 日 K：web.ifzq.gtimg.cn 支持 CORS，优先直连（不占用转发）
+    let klineRelayHits = 0;
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.hostname === 'web.ifzq.gtimg.cn' && u.pathname.endsWith('/newfqkline/get')) {
+        return new Response(JSON.stringify({ code: 0, data: { sh600519: { qfqday: [
+          ['2026-12-18', 1490, 1495, 1500, 1480, 1000, {}, 1.2, 150000.5],
+        ] } } }), { status: 200 });
+      }
+      if (u.pathname === '/__api/eastmoney') klineRelayHits++;
+      throw new Error('Unexpected request: ' + u.href);
+    };
+    const directK = await T.fetchTencentKline('600519', 5);
+    eq(directK.length, 1, '腾讯日 K 优先从 web.ifzq.gtimg.cn 直连获取');
+    eq(klineRelayHits, 0, '日 K 直连成功时不经过转发');
+
+    // 直连失败时回退到经转发的 newfqkline
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.hostname === 'web.ifzq.gtimg.cn') throw new TypeError('Failed to fetch');
+      if (u.pathname === '/__api/eastmoney') {
+        klineRelayHits++;
+        return new Response(JSON.stringify({ code: 0, data: { sh600519: { qfqday: [
+          ['2026-12-21', 1495, 1500, 1505, 1490, 1200, {}, 1.3, 180000],
+        ] } } }), { status: 200 });
+      }
+      throw new Error('Unexpected request: ' + u.href);
+    };
+    const fallbackK = await T.fetchTencentKline('600519', 5);
+    eq(fallbackK.length, 1, '日 K 直连失败时回退到转发端点');
+    ok(klineRelayHits >= 1, '回退时经同源转发获取日 K');
   } finally {
     globalThis.fetch = originalFetch;
     if (originalWindow === undefined) delete globalThis.window;

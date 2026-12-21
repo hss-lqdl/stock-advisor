@@ -6,6 +6,25 @@
 
 ---
 
+## v1.5.49 · 2026-12-21
+
+### 性能优化（腾讯备用源模式下首次加载约 2 分钟 → 大幅缩短，不删减任何数据/功能）
+- **远程转发 nginx 开启 HTTP/2 + upstream keepalive + gzip**：浏览器对同一 `host:8443` 的并发请求不再受 HTTP/1.1 六连接上限约束；nginx↔Node 转发服务复用长连接。
+- **腾讯备用源并发上限 6 → 24**（`TENCENT_CONCURRENCY`）：`fetchSnapshot` / `fetchBoards` / `fetchQuotes` / `fetchKlines` 在腾讯路径生效，东财路径维持原 6 并发；`qt.gtimg.cn` 直连报价单独限制在 8 并发以内。实测经 VPS HTTP/2 转发 96 个请求：并发 6 时 14.4s → 并发 24 时 3.2–3.8s，零报错。
+- **跳过必败直连**：`proxy.finance.qq.com` 无 CORS 头，有转发候选时直接走转发（直连仅作最后兜底），省去每次 ~90ms 的无效直连；`qt.gtimg.cn` 仍直连优先。
+- **日 K / 指数 K 直连**：改用 `web.ifzq.gtimg.cn/appstock/app/newfqkline/get`（带 `Access-Control-Allow-Origin: *`，10 字段含成交额，与转发端点数据一致），直连失败再回退经转发的 `proxy.finance.qq.com/ifzqgtimg/.../newfqkline/get`；首次加载 180 只 K 线不再绕行美国 VPS。
+- **板块成分 60 秒内存缓存**：`enrichTencentMembership` 回填归属时拉过的板块成分，主线 Top 板块 `fetchBoardConstituents` 直接复用；每次 `loadAll` 开始时清空（`clearTencentCache`）。
+- **快照与板块并行拉取**：`loadAll` 中 `fetchBoards` 与 `fetchSnapshot` 同时发起，隐藏板块拉取耗时。
+- **东财冷却期跨刷新持久化**：`localStorage['sa_em_down_until']` 记录冷却截止时间，刷新/重开页面若仍在 3 分钟冷却期内直接走腾讯备用源，不再每次冷启动先撞一轮必败的东财镜像；冷却到期后照常重新探测东财。
+
+### 验证
+- 离线自测 1046 → 1063 项断言全过（新增：冷却持久化、板块成分缓存、proxy 直连跳过、日 K 直连优先与回退）。
+- VPS：`nginx -t` 通过并 reload；HTTP/2 ALPN `h2` 协商成功；96 请求并发 12/16/24 零报错。
+
+**版本** v1.5.49 · 2026-12-21
+
+---
+
 ## v1.5.48 · 2026-12-21
 
 ### 新增

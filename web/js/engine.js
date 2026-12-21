@@ -5,7 +5,7 @@
 import {
   fetchSnapshot, fetchBoards, fetchBoardConstituents, fetchIndexKline, fetchLimitPool,
   fetchQuotes, fetchKlines, ymd, klineQuality, F_SNAP_LITE, enrichTencentMembership,
-  activeDataSource,
+  activeDataSource, TENCENT_CONCURRENCY, clearTencentCache,
 } from './api.js';
 import {
   buildUniverse, normalizeStock, poolToMap, limitPrices, cloneStats,
@@ -105,9 +105,15 @@ export async function loadAll(opt = {}) {
   const dateStr = ymd();
 
   const t0 = Date.now();
+  // 本次加载内板块成分只复用内存缓存（归属回填 → 主线成分股），每次全量刷新从新开始
+  clearTencentCache();
 
-  // 1. 全市场快照
+  // 1. 全市场快照（板块列表与快照相互独立，提前并行发起，用满转发并发、隐藏板块拉取耗时）
   onProgress({ phase: 'snapshot', pct: 2, text: '拉取全市场行情…' });
+  const boardsPromise = fetchBoards({ limit: 6 }).then(
+    (list) => ({ ok: true, list }),
+    (error) => ({ ok: false, error }),
+  );
   const rows = await fetchSnapshot({
     fields: F_SNAP_LITE + ',f9,f10,f23,f21,f62,f100,f103',
     limit: 6,
@@ -127,12 +133,17 @@ export async function loadAll(opt = {}) {
       });
     },
   });
-  if (!rows.length) throw new Error('全市场行情为空，请检查网络');
+  if (!rows.length) {
+    boardsPromise.catch(() => {});
+    throw new Error('全市场行情为空，请检查网络');
+  }
   onProgress({ phase: 'snapshot', pct: 40, text: `已获取 ${rows.length} 只股票` });
 
-  // 2. 板块
+  // 2. 板块（与快照并行，通常已经就绪）
   onProgress({ phase: 'boards', pct: 42, text: '拉取概念与行业板块…' });
-  const boards = await fetchBoards({ limit: 6 });
+  const boardsResult = await boardsPromise;
+  if (!boardsResult.ok) throw boardsResult.error;
+  const boards = boardsResult.list;
   onProgress({ phase: 'boards', pct: 56, text: `已获取 ${boards.length} 个板块` });
 
   // 3. 指数 K 线 + 涨跌停池（并行）
@@ -152,7 +163,7 @@ export async function loadAll(opt = {}) {
     onProgress({ phase: 'membership', pct: 65, text: '补全个股所属板块（备用行情源）…' });
     try {
       await enrichTencentMembership(rows, boards, previewMl, {
-        limit: 6,
+        limit: TENCENT_CONCURRENCY,
         onProgress: (done, total) => {
           onProgress({ phase: 'membership', pct: 65, text: `补全个股所属板块 ${done}/${total}` });
         },

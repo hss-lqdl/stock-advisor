@@ -21,8 +21,16 @@ import { relayCandidates } from './relay.js';
 const RANK_BASE = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank';
 const STOCK_APP = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app';
 const QT_BASE = 'https://qt.gtimg.cn';
+/** 腾讯日 K 直连端点：带 Access-Control-Allow-Origin: *，浏览器可直接访问，无需经转发（比美国 VPS 转发快数倍）；
+ *  必须用 newfqkline（10 字段，含成交额 r[8]），fqkline 只有 6 字段会丢成交额。 */
+const KLINE_WEB = 'https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get';
 
 const DEFAULT_TIMEOUT = 12000;
+/** 腾讯备用源的并发上限：转发经远程 VPS（单次 0.6–1.2s，HTTP/2 多路复用），并发 24 实测 96 请求 3.2–3.8s、零报错 */
+export const TENCENT_CONCURRENCY = 24;
+/** 板块成分短时缓存（避免主线 Top 板块被「归属回填」和「主线成分股」重复拉取） */
+const BOARD_MEMBER_TTL = 60 * 1000;
+const boardMemberCache = new Map();
 
 /* ---------------- 基础工具 ---------------- */
 
@@ -73,13 +81,35 @@ async function fetchBytes(url, timeout) {
   }
 }
 
-/** 先直连，失败（多为 CORS）再依次走本地同源转发 / 远程转发 */
+/**
+ * 先直连，失败再依次走本地同源转发 / 远程转发。
+ * 特例：proxy.finance.qq.com 已知不带 CORS 头，浏览器直连必然失败（每次浪费 ~90ms 再走转发），
+ * 因此配置了转发候选时直接走转发，直连只作为最后兜底；qt.gtimg.cn 支持 CORS，仍直连优先。
+ */
 async function fetchBytesWithRelay(url, timeout = DEFAULT_TIMEOUT) {
+  let target = null;
+  try { target = new URL(url); } catch (err) { /* 非法 URL 交给 fetch 抛错 */ }
+  const relayFirst = !!(target && target.hostname === 'proxy.finance.qq.com');
+  if (relayFirst) {
+    const relays = await relayCandidates(target, isTencentUpstream);
+    let lastRelayError = null;
+    for (const relay of relays) {
+      try {
+        return await fetchBytes(relay, timeout);
+      } catch (relayError) {
+        lastRelayError = relayError;
+      }
+    }
+    try {
+      return await fetchBytes(url, timeout);
+    } catch (directError) {
+      throw lastRelayError || directError;
+    }
+  }
   try {
     return await fetchBytes(url, timeout);
   } catch (e) {
-    let target;
-    try { target = new URL(url); } catch (err) { throw e; }
+    if (!target) throw e;
     const relays = await relayCandidates(target, isTencentUpstream);
     let lastError = e;
     for (const relay of relays) {
@@ -113,7 +143,7 @@ async function fetchJSONTencent(url, timeout = DEFAULT_TIMEOUT) {
 }
 
 /** 并发池：失败返回 null，不中断整体 */
-async function pool(tasks, limit = 6) {
+async function pool(tasks, limit = TENCENT_CONCURRENCY) {
   const results = new Array(tasks.length);
   let next = 0;
   async function worker() {
@@ -152,7 +182,7 @@ function boardRankUrl(boardType, offset, count) {
  * @returns {Promise<{total:number, rows:Array}>}
  */
 async function fetchRankPages(buildUrl, pageSize, what, opt = {}) {
-  const limit = Math.max(1, opt.limit || 6);
+  const limit = Math.max(1, opt.limit || TENCENT_CONCURRENCY);
   const step = Math.max(1, Math.floor(pageSize * 0.8));
   const found = new Map();
   let total = 0;
@@ -375,6 +405,8 @@ export async function fetchTencentQuotes(codes, fields = '', opt = {}) {
   const out = new Map();
   if (!list.length) return out;
   const CHUNK = opt.chunk || 150;
+  // qt.gtimg.cn 是直连腾讯，次数少（每批 150 只）且对突发并发敏感，单独限制在 8 并发以内
+  const quoteLimit = Math.min(8, Math.max(1, opt.limit || 8));
   const chunks = [];
   for (let i = 0; i < list.length; i += CHUNK) chunks.push(list.slice(i, i + CHUNK));
   let done = 0;
@@ -395,13 +427,13 @@ export async function fetchTencentQuotes(codes, fields = '', opt = {}) {
         try { opt.onProgress(done, chunks.length); } catch (e) { /* ignore */ }
       }
     }
-  }), opt.limit || 6);
+  }), quoteLimit);
   return out;
 }
 
 /** 全市场快照（沪深 A 股，东财 f 字段） */
 export async function fetchTencentSnapshot(opt = {}) {
-  const limit = opt.limit || 6;
+  const limit = opt.limit || TENCENT_CONCURRENCY;
   const { rows: rankRows } = await fetchRankPages(
     (offset, count) => rankListUrl('aStock', offset, count),
     200,
@@ -439,7 +471,7 @@ export async function fetchTencentSnapshot(opt = {}) {
 
 /** 概念 + 行业板块（腾讯申万二级行业 + 概念） */
 export async function fetchTencentBoards(opt = {}) {
-  const limit = opt.limit || 6;
+  const limit = opt.limit || TENCENT_CONCURRENCY;
   const [indu, concept] = await Promise.all([
     fetchRankPages((offset, count) => boardRankUrl('hy2', offset, count), 100, '行业板块', { limit }),
     fetchRankPages((offset, count) => boardRankUrl('gn', offset, count), 100, '概念板块', { limit }),
@@ -456,16 +488,35 @@ export async function fetchTencentBoards(opt = {}) {
   return out;
 }
 
+/**
+ * 拉某个腾讯板块（pt 代码）的全部成分原始行（带 60 秒内存缓存）。
+ * 同一次加载里，板块成分会先被 enrichTencentMembership 拉一遍做归属回填，
+ * 随后主线 Top 板块又要 fetchBoardConstituents 拉成分；缓存让后者直接命中，省一轮转发往返。
+ */
+async function fetchBoardMemberRankRows(boardCode, innerLimit = 2) {
+  const code = String(boardCode || '');
+  const hit = boardMemberCache.get(code);
+  if (hit && Date.now() - hit.at < BOARD_MEMBER_TTL) return hit.rows;
+  const { rows } = await fetchRankPages(
+    (offset, count) => rankListUrl(code, offset, count),
+    200,
+    '板块成分',
+    { limit: innerLimit },
+  );
+  boardMemberCache.set(code, { at: Date.now(), rows });
+  return rows;
+}
+
+/** 清空板块成分缓存（测试用 / 手动刷新时调用） */
+export function clearTencentCache() {
+  boardMemberCache.clear();
+}
+
 /** 板块成分股（腾讯 pt 代码） */
 export async function fetchTencentBoardConstituents(boardCode, opt = {}) {
   const code = String(boardCode || '').trim();
   if (!/^pt[0-9A-Za-z]+$/.test(code)) throw new TypeError('无效板块代码');
-  const { rows: rankRows } = await fetchRankPages(
-    (offset, count) => rankListUrl(code, offset, count),
-    200,
-    '板块成分',
-    { limit: opt.limit || 2 },
-  );
+  const rankRows = await fetchBoardMemberRankRows(code, opt.limit || 2);
   const out = [];
   for (const rec of rankRows) {
     if (!rec || !/^(sh|sz)\d{6}$/.test(String(rec.code))) continue;
@@ -489,13 +540,35 @@ export async function fetchTencentIndexes(opt = {}) {
   return out;
 }
 
+/** 直连腾讯 web.ifzq.gtimg.cn 取 JSON（该域名带 CORS 头，不过转发；失败由调用方回退转发端点） */
+async function fetchJSONDirect(url, timeout = DEFAULT_TIMEOUT) {
+  const buf = await fetchBytes(url, timeout);
+  const text = new TextDecoder('utf-8').decode(buf).trim();
+  if (text.startsWith('{')) return JSON.parse(text);
+  const idx = text.indexOf('{');
+  if (idx >= 0) return JSON.parse(text.slice(idx));
+  throw new Error('腾讯日 K 响应不是合法 JSON');
+}
+
 /** 个股日 K（前复权），返回 parseKlines 同结构 */
 export async function fetchTencentKline(code, lmt = 120, opt = {}) {
   const sym = tencentSym(code);
-  const url = `${STOCK_APP}/newfqkline/get?param=${sym},day,,,${Math.max(1, lmt | 0)},qfq`;
-  const j = await fetchJSONTencent(url, opt.timeout || 12000);
-  const d = j && j.data && j.data[sym];
-  const arr = d && (d.qfqday || d.day);
+  const n = Math.max(1, lmt | 0);
+  const timeout = opt.timeout || 12000;
+  let arr = null;
+  try {
+    const j = await fetchJSONDirect(`${KLINE_WEB}?param=${sym},day,,,${n},qfq`, timeout);
+    const d = j && j.data && j.data[sym];
+    arr = d && (d.qfqday || d.day);
+  } catch (e) {
+    arr = null;
+  }
+  if (!Array.isArray(arr) || !arr.length) {
+    const url = `${STOCK_APP}/newfqkline/get?param=${sym},day,,,${n},qfq`;
+    const j = await fetchJSONTencent(url, timeout);
+    const d = j && j.data && j.data[sym];
+    arr = d && (d.qfqday || d.day);
+  }
   if (!Array.isArray(arr) || !arr.length) throw new Error('腾讯日 K 无数据');
   return arr;
 }
@@ -503,10 +576,22 @@ export async function fetchTencentKline(code, lmt = 120, opt = {}) {
 /** 指数日 K（腾讯符号），返回原始行数组，交 parseTencentKlineRows 转换 */
 export async function fetchTencentIndexKline(secid = '1.000001', lmt = 250, opt = {}) {
   const sym = symFromSecid(secid);
-  const url = `${STOCK_APP}/newfqkline/get?param=${sym},day,,,${Math.max(1, lmt | 0)},`;
-  const j = await fetchJSONTencent(url, opt.timeout || 12000);
-  const d = j && j.data && j.data[sym];
-  const arr = d && (d.day || d.qfqday);
+  const n = Math.max(1, lmt | 0);
+  const timeout = opt.timeout || 12000;
+  let arr = null;
+  try {
+    const j = await fetchJSONDirect(`${KLINE_WEB}?param=${sym},day,,,${n},`, timeout);
+    const d = j && j.data && j.data[sym];
+    arr = d && (d.day || d.qfqday);
+  } catch (e) {
+    arr = null;
+  }
+  if (!Array.isArray(arr) || !arr.length) {
+    const url = `${STOCK_APP}/newfqkline/get?param=${sym},day,,,${n},`;
+    const j = await fetchJSONTencent(url, timeout);
+    const d = j && j.data && j.data[sym];
+    arr = d && (d.day || d.qfqday);
+  }
   if (!Array.isArray(arr) || !arr.length) throw new Error('腾讯指数日 K 无数据');
   return arr;
 }
@@ -551,7 +636,7 @@ export async function fetchTencentServerClock(opt = {}) {
  * 直接在 rows 上原地修改。失败的单板块忽略，不影响整体。
  */
 export async function enrichTencentMembership(rows, boards, ml, opt = {}) {
-  const limit = opt.limit || 6;
+  const limit = opt.limit || TENCENT_CONCURRENCY;
   const rowByCode = new Map();
   for (const r of rows || []) {
     if (r && r.f12) rowByCode.set(String(r.f12), r);
@@ -570,12 +655,7 @@ export async function enrichTencentMembership(rows, boards, ml, opt = {}) {
   const results = new Array(list.length);
   await pool(list.map((b, i) => async () => {
     try {
-      const { rows: mem } = await fetchRankPages(
-        (offset, count) => rankListUrl(b.f12, offset, count),
-        200,
-        `板块${b.f14}成分`,
-        { limit: 2 },
-      );
+      const mem = await fetchBoardMemberRankRows(String(b.f12), 2);
       const codes = [];
       for (const rec of mem) {
         const m = rec && rec.code && /^(sh|sz)(\d{6})$/.exec(String(rec.code));

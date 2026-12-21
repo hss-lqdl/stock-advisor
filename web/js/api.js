@@ -9,11 +9,11 @@ import {
   fetchTencentSnapshot, fetchTencentBoards, fetchTencentBoardConstituents,
   fetchTencentQuotes, fetchTencentIndexes, fetchTencentKline, fetchTencentIndexKline,
   fetchTencentMinute, fetchTencentServerClock, enrichTencentMembership,
-  parseTencentKlineRows,
+  parseTencentKlineRows, TENCENT_CONCURRENCY, clearTencentCache,
 } from './tencent-source.js';
 import { relayCandidates } from './relay.js';
 
-export { enrichTencentMembership, parseTencentKlineRows };
+export { enrichTencentMembership, parseTencentKlineRows, TENCENT_CONCURRENCY, clearTencentCache };
 
 const HOST_PUSH = 'https://push2test.eastmoney.com';
 /*
@@ -153,15 +153,42 @@ export function hostHealthSnapshot() {
 let eastmoneyDownUntil = 0;
 let klineEmFails = 0;   // 连续「东财日 K 全镜像失败」计数，达到阈值即整体降级
 const EASTMONEY_DOWN_MS = 3 * 60 * 1000;
+/**
+ * 东财冷却截止时间持久化到 localStorage：
+ * 刷新页面 / 重新打开时若仍在冷却期内，直接走腾讯备用源，
+ * 免去每次冷启动都先撞一轮必死的东财镜像（每次浪费约 5–10 秒）。
+ * 冷却到期后照常重新探测东财，恢复主源不受影响。
+ */
+const EM_DOWN_KEY = 'sa_em_down_until';
+function readEmDownUntil() {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const v = Number(localStorage.getItem(EM_DOWN_KEY) || 0);
+    const now = Date.now();
+    return Number.isFinite(v) && v > now && v - now <= EASTMONEY_DOWN_MS + 5000 ? v : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+function writeEmDownUntil(v) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (v > 0) localStorage.setItem(EM_DOWN_KEY, String(v));
+    else localStorage.removeItem(EM_DOWN_KEY);
+  } catch (e) { /* 隐私模式等场景忽略 */ }
+}
+eastmoneyDownUntil = readEmDownUntil();
 
 function emUsable() {
   return Date.now() >= eastmoneyDownUntil;
 }
 function markEmDown() {
   eastmoneyDownUntil = Date.now() + EASTMONEY_DOWN_MS;
+  writeEmDownUntil(eastmoneyDownUntil);
 }
 function markEmUp() {
   eastmoneyDownUntil = 0;
+  writeEmDownUntil(0);
 }
 
 /** 仅「网络/HTTP 层失败」才降级；数据不完整等业务性拒绝保持原样报错 */
@@ -176,6 +203,7 @@ function shouldFallbackToTencent(error) {
 export function resetSourceState() {
   eastmoneyDownUntil = 0;
   klineEmFails = 0;
+  writeEmDownUntil(0);
 }
 
 /** 当前生效的行情源：'eastmoney' | 'tencent' */
@@ -615,7 +643,8 @@ export async function fetchList(fs, fields, opt = {}) {
  * 数据不完整等业务性拒绝（非网络故障）仍然直接报错。
  */
 export async function fetchSnapshot(opt = {}) {
-  if (!emUsable()) return fetchTencentSnapshot(opt);
+  const txOpt = { ...opt, limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) };
+  if (!emUsable()) return fetchTencentSnapshot(txOpt);
   try {
     const rows = await fetchSnapshotEastmoney(opt);
     markEmUp();
@@ -624,7 +653,7 @@ export async function fetchSnapshot(opt = {}) {
     if (!shouldFallbackToTencent(error)) throw error;
     markEmDown();
     try {
-      return await fetchTencentSnapshot(opt);
+      return await fetchTencentSnapshot(txOpt);
     } catch (txError) {
       throw new ApiError(
         `东财与备用行情源（腾讯）均不可用：${txError && txError.message ? txError.message : txError}`,
@@ -673,7 +702,8 @@ async function fetchSnapshotEastmoney(opt = {}) {
 
 /** 板块列表（概念 + 行业合并）；东财不可用时降级到腾讯板块 */
 export async function fetchBoards(opt = {}) {
-  if (!emUsable()) return fetchTencentBoards(opt);
+  const txOpt = { ...opt, limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) };
+  if (!emUsable()) return fetchTencentBoards(txOpt);
   try {
     const boards = await fetchBoardsEastmoney(opt);
     markEmUp();
@@ -682,7 +712,7 @@ export async function fetchBoards(opt = {}) {
     if (!shouldFallbackToTencent(error)) throw error;
     markEmDown();
     try {
-      return await fetchTencentBoards(opt);
+      return await fetchTencentBoards(txOpt);
     } catch (txError) {
       throw new ApiError(
         `东财与备用行情源（腾讯）均不可用：${txError && txError.message ? txError.message : txError}`,
@@ -740,7 +770,7 @@ export async function fetchQuotes(codes, fields = F_SNAP_LITE, opt = {}) {
   if (!list.length) return [];
 
   if (!emUsable()) {
-    const txMap = await fetchTencentQuotes(list, fields, { limit: opt.limit || 5 });
+    const txMap = await fetchTencentQuotes(list, fields, { limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) });
     return list.filter((code) => txMap.has(code)).map((code) => txMap.get(code));
   }
 
@@ -780,7 +810,7 @@ export async function fetchQuotes(codes, fields = F_SNAP_LITE, opt = {}) {
   // 东财多轮补拉后仍有缺口（接口整体不可达 / 限流）→ 用腾讯 qt.gtimg 补齐
   if (pending.length) {
     try {
-      const txMap = await fetchTencentQuotes(pending, fields, { limit: opt.limit || 5 });
+      const txMap = await fetchTencentQuotes(pending, fields, { limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) });
       for (const code of pending) {
         const row = txMap.get(code);
         if (row) quoteByCode.set(code, row);
@@ -950,7 +980,8 @@ export async function fetchMinuteKline(code, opt = {}) {
  */
 export async function fetchKlines(codes, lmt = 120, opt = {}) {
   const map = new Map();
-  const limit = opt.limit || 6;
+  // 东财路径维持 6 并发；已降级到腾讯（直连 web.ifzq / 经转发）时用更高的腾讯并发
+  const limit = emUsable() ? (opt.limit || 6) : Math.max(opt.limit || 0, TENCENT_CONCURRENCY);
   const passes = opt.passes ?? 2;
   const total = codes.length;
   let done = 0;

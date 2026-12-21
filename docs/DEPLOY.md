@@ -260,7 +260,7 @@ GitHub Pages 是纯静态托管，浏览器直连腾讯 `proxy.finance.qq.com`�
 | --- | --- | --- |
 | 转发服务 | `/home/lqdl/stock-advisor-relay/relay-server.mjs`（来自 `vps/relay-server.mjs`） | 监听 `127.0.0.1:8790`，只做 `/__ping` 与 `/__api/eastmoney` 白名单转发 |
 | systemd 单元 | `/etc/systemd/system/stock-advisor-relay.service`（来自 `vps/stock-advisor-relay.service`） | `systemctl status/restart stock-advisor-relay`，开机自启 |
-| nginx 站点 | `/etc/nginx/conf.d/stock-advisor-relay.conf` | `listen 8443 ssl`，`/__ping` 与 `/__api/eastmoney` 反代到 `127.0.0.1:8790`，其余 404 |
+| nginx 站点 | `/etc/nginx/conf.d/stock-advisor-relay.conf` | `listen 8443 ssl http2`（HTTP/2 多路复用）+ `upstream` keepalive（nginx↔Node 长连接）+ gzip；`/__ping` 与 `/__api/eastmoney` 反代到 `127.0.0.1:8790`，其余 404 |
 | TLS 证书 | `/etc/nginx/ssl/stock-advisor-relay.crt` / `.key` | Let's Encrypt shortlived IP 证书（有效期约 6 天，acme.sh 每 6 小时检查自动续期并 reload nginx） |
 
 首次部署步骤（VPS 上，Ubuntu 24.04，`lqdl` 有免密 sudo）：
@@ -286,12 +286,47 @@ sudo mkdir -p /etc/nginx/ssl && sudo chown lqdl:lqdl /etc/nginx/ssl && chmod 700
 #    再写入 vps/stock-advisor-relay.service 到 /etc/systemd/system/ 并：
 sudo systemctl daemon-reload && sudo systemctl enable --now stock-advisor-relay
 
-# 5) 写入 nginx 8443 TLS 站点配置后：
+# 5) 写入 nginx 8443 TLS 站点配置（v1.5.49 起需 HTTP/2 + keepalive + gzip；完整配置见下）后：
 sudo nginx -t && sudo systemctl reload nginx
 
 # 6) 验证
 curl -sS https://198.84.99.186:8443/__ping       # → ok，带 Access-Control-Allow-Origin: *
 ```
+
+性能版 nginx 配置要点（`/etc/nginx/conf.d/stock-advisor-relay.conf`）：
+
+```nginx
+upstream stock_advisor_relay {
+    server 127.0.0.1:8790;
+    keepalive 64;
+    keepalive_requests 10000;
+    keepalive_timeout 65s;
+}
+server {
+    listen 8443 ssl http2;          # HTTP/2：单连接多路复用，突破 HTTP/1.1 同源 6 连接上限
+    listen [::]:8443 ssl http2;
+    server_name 198.84.99.186;
+    # ssl_certificate / ssl_certificate_key / ssl_protocols / ssl_session_cache 同前
+    keepalive_timeout 120s;
+    keepalive_requests 20000;
+    gzip on; gzip_proxied any; gzip_min_length 1024; gzip_comp_level 4;
+    gzip_types application/json text/plain;
+    location = /__api/eastmoney {
+        proxy_pass http://stock_advisor_relay;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";   # 启用 upstream keepalive
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_connect_timeout 10s; proxy_read_timeout 30s; proxy_send_timeout 30s;
+    }
+    location = /__ping { proxy_pass http://stock_advisor_relay; proxy_http_version 1.1; proxy_set_header Connection ""; }
+    location / { return 404; }
+}
+```
+
+客户端侧配套（v1.5.49）：`TENCENT_CONCURRENCY = 24`（仅腾讯备用源路径；东财路径仍为 6；`qt.gtimg.cn` 直连报价限制 8 并发）；
+日 K / 指数 K 优先直连 `web.ifzq.gtimg.cn/appstock/app/newfqkline/get`（CORS `*`，10 字段含成交额）并回退转发端点；
+`proxy.finance.qq.com` 有转发候选时跳过必败直连；板块成分 60 秒内存缓存；快照与板块并行拉取；东财冷却截止时间持久化到 `localStorage`。
 
 **注意**：
 - IP 证书有效期约 6 天（Let's Encrypt shortlived profile），依赖 `~/.acme.sh/acme.sh --cron` 定时任务自动续期；
