@@ -92,6 +92,8 @@ and `.server_url` are local/ignored artifacts; they are not release files.
 | `web/js/relay.js` | 同源 / 远程转发（Worker、Netlify Function）候选地址解析 |
 | `cloudflare/` | 远程行情转发：Cloudflare Worker（`relay-worker.js` + `wrangler.toml`） |
 | `netlify/functions/relay.mjs` | 远程行情转发：Netlify Function（v2）版本 |
+| `vps/relay-server.mjs` | 远程行情转发：自建 VPS 独立 Node 转发服务（白名单 + CORS，默认 `127.0.0.1:8790`） |
+| `vps/stock-advisor-relay.service` | 自建 VPS 转发服务的 systemd 单元 |
 | `web/js/store.js` | IndexedDB 持久化 |
 | `web/js/engine.js` | 行情加载、股票池与分析流程 |
 | `web/js/main.js` | 应用状态、启动、刷新、页面编排 |

@@ -6,6 +6,20 @@
 
 ---
 
+## v1.5.48 · 2026-12-21
+
+### 新增
+- 自建 VPS 行情转发服务 `vps/relay-server.mjs`（+ `vps/stock-advisor-relay.service` systemd 单元）：接口与白名单同 `server.mjs`，默认只监听 `127.0.0.1:8790`，由 nginx HTTPS 反代对外提供 `/__ping` 与 `/__api/eastmoney`。
+- `web/js/config.js` 的 `REMOTE_RELAY_BASE` 指向已部署的自建转发 `https://198.84.99.186:8443`（GitHub Pages 线上站备用源经此转发获取腾讯行情）。
+
+### 验证
+- 新增 `vps/relay-server.mjs` 离线回归测试（白名单、`/__ping`、OPTIONS 预检、403/400/404、经转发的响应透传与 CORS 头）。
+- 线上转发实测：`/__ping` 返回 `ok` 且带 `Access-Control-Allow-Origin: *`；经转发获取腾讯 getRank 返回 200。
+
+**版本** v1.5.48 · 2026-12-21
+
+---
+
 ## v1.5.47 · 2026-12-21
 
 ### 新增

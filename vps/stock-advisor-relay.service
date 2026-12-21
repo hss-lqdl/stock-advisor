@@ -1,0 +1,17 @@
+[Unit]
+Description=Stock Advisor quote relay (whitelisted Tencent/Eastmoney proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lqdl
+ExecStart=/usr/bin/node /home/lqdl/stock-advisor-relay/relay-server.mjs
+Environment=RELAY_HOST=127.0.0.1
+Environment=RELAY_PORT=8790
+Environment=ALLOW_ORIGIN=*
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

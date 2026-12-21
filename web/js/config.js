@@ -29,9 +29,9 @@ export function withDefaults(settings) {
 /**
  * 远程行情转发服务基地址（GitHub Pages 等纯静态部署时使用）。
  * 腾讯 proxy.finance.qq.com 无 CORS 头，浏览器需经转发访问；
- * 留空表示不启用。部署 Cloudflare Worker / Netlify Function 后填其地址，例如：
- *   'https://stock-advisor-relay.xxx.workers.dev'
+ * 留空表示不启用。当前指向自建 VPS（RackNerd）上的转发服务：
+ *   https://198.84.99.186:8443  （nginx TLS:8443 → vps/relay-server.mjs:8790）
  * 转发接口约定：GET <base>/__api/eastmoney?url=<encodeURIComponent(上游URL)>
- * 说明见 cloudflare/relay-worker.js、netlify/functions/relay.mjs 与 docs/DEPLOY.md。
+ * 说明见 vps/relay-server.mjs、cloudflare/relay-worker.js、netlify/functions/relay.mjs 与 docs/DEPLOY.md。
  */
-export const REMOTE_RELAY_BASE = '';
+export const REMOTE_RELAY_BASE = 'https://198.84.99.186:8443';

@@ -250,3 +250,51 @@ GitHub Pages 是纯静态托管，浏览器直连腾讯 `proxy.finance.qq.com`�
   Cloudflare 方案需绑定自有域名才能在国内稳定访问，否则优先 Netlify 或直接部署 `server.mjs`。
 - 填好 `REMOTE_RELAY_BASE` 后按第二节重新发布（版本号需 bump），今日页底部在备用源生效时显示「数据来源：腾讯行情（备用源）」。
 - 浏览器请求上游失败时的转发顺序：私有/回环地址（本地 `server.mjs`）→ 远程转发（`REMOTE_RELAY_BASE`）→ 公网同源 `/__ping` 探测成功时走同源转发。
+
+### 已部署方案：自建 VPS（RackNerd `198.84.99.186`）+ nginx HTTPS
+
+当前线上 `REMOTE_RELAY_BASE = 'https://198.84.99.186:8443'`。VPS 的 443 端口被 xray 占用，
+因此转发走 8443（UFW 已放行），nginx 用 Let's Encrypt **IP 证书**提供 TLS，反代到本机 Node 转发服务：
+
+| 组件 | 位置 | 说明 |
+| --- | --- | --- |
+| 转发服务 | `/home/lqdl/stock-advisor-relay/relay-server.mjs`（来自 `vps/relay-server.mjs`） | 监听 `127.0.0.1:8790`，只做 `/__ping` 与 `/__api/eastmoney` 白名单转发 |
+| systemd 单元 | `/etc/systemd/system/stock-advisor-relay.service`（来自 `vps/stock-advisor-relay.service`） | `systemctl status/restart stock-advisor-relay`，开机自启 |
+| nginx 站点 | `/etc/nginx/conf.d/stock-advisor-relay.conf` | `listen 8443 ssl`，`/__ping` 与 `/__api/eastmoney` 反代到 `127.0.0.1:8790`，其余 404 |
+| TLS 证书 | `/etc/nginx/ssl/stock-advisor-relay.crt` / `.key` | Let's Encrypt shortlived IP 证书（有效期约 6 天，acme.sh 每 6 小时检查自动续期并 reload nginx） |
+
+首次部署步骤（VPS 上，Ubuntu 24.04，`lqdl` 有免密 sudo）：
+
+```bash
+# 1) 安装 acme.sh（自带 cron 每 6 小时 --cron）
+curl -sS https://get.acme.sh | sh
+
+# 2) 用 nginx 现有站点 /var/www/site 作 webroot 签发 IP 证书（shortlived profile）
+sudo mkdir -p /var/www/site/.well-known/acme-challenge
+sudo chown -R lqdl:lqdl /var/www/site/.well-known
+~/.acme.sh/acme.sh --issue --server letsencrypt -d 198.84.99.186 -w /var/www/site \
+  --certificate-profile shortlived --days 3
+
+# 3) 安装证书并配置续期后自动 reload nginx
+sudo mkdir -p /etc/nginx/ssl && sudo chown lqdl:lqdl /etc/nginx/ssl && chmod 700 /etc/nginx/ssl
+~/.acme.sh/acme.sh --install-cert -d 198.84.99.186 \
+  --key-file /etc/nginx/ssl/stock-advisor-relay.key \
+  --fullchain-file /etc/nginx/ssl/stock-advisor-relay.crt \
+  --reloadcmd "sudo systemctl reload nginx"
+
+# 4) 部署转发服务（从本机 scp vps/relay-server.mjs 到 ~/stock-advisor-relay/）
+#    再写入 vps/stock-advisor-relay.service 到 /etc/systemd/system/ 并：
+sudo systemctl daemon-reload && sudo systemctl enable --now stock-advisor-relay
+
+# 5) 写入 nginx 8443 TLS 站点配置后：
+sudo nginx -t && sudo systemctl reload nginx
+
+# 6) 验证
+curl -sS https://198.84.99.186:8443/__ping       # → ok，带 Access-Control-Allow-Origin: *
+```
+
+**注意**：
+- IP 证书有效期约 6 天（Let's Encrypt shortlived profile），依赖 `~/.acme.sh/acme.sh --cron` 定时任务自动续期；
+  删除 `~lqdl/.acme.sh` 或清掉对应 crontab 会导致证书过期后线上备用源全部 CORS/证书失败。
+- VPS 在境外（美国），经转发单次请求延迟约 0.5–2 秒（视网络而定）；如长期使用建议换国内或近岸服务器。
+- 443 端口被 xray 占用，不要动 `/usr/local/etc/xray/config.json`；如改端口需同步改 `REMOTE_RELAY_BASE`。

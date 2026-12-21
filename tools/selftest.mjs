@@ -2566,7 +2566,7 @@ async function testRelayOffline() {
     globalThis.window = { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765' } };
     R.resetRelayState();
 
-    let list = await R.relayCandidates(target, allow);
+    let list = await R.relayCandidates(target, allow, { remoteBase: '' });
     eq(list.length, 1, '私有地址：仅同源转发');
     ok(list[0].startsWith('http://127.0.0.1:8765/__api/eastmoney?url='), '同源转发指向 /__api/eastmoney');
     eq(fetchCalls.length, 0, '私有地址不发 /__ping 探测');
@@ -2586,17 +2586,25 @@ async function testRelayOffline() {
     globalThis.fetch = async (input) => { fetchCalls.push(String(input)); return new Response('Not Found', { status: 404 }); };
     R.resetRelayState();
     fetchCalls = [];
-    list = await R.relayCandidates(target, allow);
+    list = await R.relayCandidates(target, allow, { remoteBase: '' });
     eq(list.length, 0, '公网静态站点 /__ping 404 时不启用同源转发');
     ok(fetchCalls.length === 1 && fetchCalls[0] === 'https://hss-lqdl.github.io/__ping', '公网地址只探测一次 /__ping');
-    await R.relayCandidates(target, allow);
+    await R.relayCandidates(target, allow, { remoteBase: '' });
     eq(fetchCalls.length, 1, '/__ping 探测结果被缓存');
+
+    // 默认配置的 REMOTE_RELAY_BASE（自建 VPS 转发）生效：公网站点不探测 /__ping，直接用远程转发
+    fetchCalls = [];
+    list = await R.relayCandidates(target, allow);
+    eq(list.length, 1, '默认配置的远程转发在公网静态站点生效');
+    ok(list[0] === 'https://198.84.99.186:8443/__api/eastmoney?url=' + encodeURIComponent(target.href),
+      '默认远程转发指向自建 VPS:8443');
+    eq(fetchCalls.length, 0, '默认远程转发生效时不发 /__ping 探测');
 
     // 公网部署自带 server.mjs（/__ping 返回 ok）→ 同源转发
     globalThis.fetch = async (input) => { fetchCalls.push(String(input)); return new Response('ok', { status: 200 }); };
     R.resetRelayState();
     fetchCalls = [];
-    list = await R.relayCandidates(target, allow);
+    list = await R.relayCandidates(target, allow, { remoteBase: '' });
     ok(list.length === 1 && list[0].startsWith('https://hss-lqdl.github.io/__api/eastmoney?url='),
       '公网部署 /__ping ok 时启用同源转发');
 
@@ -2631,6 +2639,68 @@ async function testRelayOffline() {
     if (originalWindow === undefined) delete globalThis.window;
     else globalThis.window = originalWindow;
     R.resetRelayState();
+  }
+}
+
+async function testVpsRelayOffline() {
+  const V = await import(new URL('../vps/relay-server.mjs', import.meta.url).href);
+  describe('vps/relay-server.mjs · 自建 VPS 行情转发');
+
+  const allow = (u) => V.isAllowedUpstream(new URL(u));
+  ok(allow('https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?board_type=hy2'), '允许腾讯板块榜单');
+  ok(allow('https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=sh600000'), '允许腾讯 K 线/分时');
+  ok(allow('https://qt.gtimg.cn/q=sh600000'), '允许 qt 行情查询');
+  ok(allow('https://push2.eastmoney.com/api/qt/clist/get?pn=1'), '允许东财行情接口');
+  ok(!allow('https://proxy.finance.qq.com/cgi/cgi-bin/other/x'), '拒绝腾讯非白名单路径');
+  ok(!allow('https://push2.eastmoney.com/api/other/x'), '拒绝东财非白名单路径');
+  ok(!allow('https://evil.example.com/api/qt/x'), '拒绝未知主机');
+  ok(!allow('http://proxy.finance.qq.com/cgi/cgi-bin/rank/x'), '拒绝非 https 上游');
+  ok(!allow('https://proxy.finance.qq.com:8443/cgi/cgi-bin/rank/x'), '拒绝非 443 端口');
+  ok(!allow('https://proxy.finance.qq.com/q=sh600000'), '拒绝非 /q= 形式');
+
+  const server = V.createRelayServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const originalFetch = globalThis.fetch;
+  try {
+    let res = await fetch(base + '/__ping');
+    eq(res.status, 200, '/__ping 返回 200');
+    eq(await res.text(), 'ok', '/__ping 返回 ok');
+    eq(res.headers.get('access-control-allow-origin'), '*', '/__ping 带 CORS 头');
+
+    res = await fetch(base + '/__api/eastmoney', { method: 'OPTIONS' });
+    eq(res.status, 204, 'OPTIONS 预检返回 204');
+
+    res = await fetch(base + '/__api/eastmoney?url=' + encodeURIComponent('https://evil.example.com/x'));
+    eq(res.status, 403, '拒绝非白名单上游（403）');
+    eq(res.headers.get('access-control-allow-origin'), '*', '错误响应也带 CORS 头');
+
+    res = await fetch(base + '/__api/eastmoney?url=not-a-url');
+    eq(res.status, 400, '非法 url 参数返回 400');
+
+    res = await fetch(base + '/nope');
+    eq(res.status, 404, '未知路径返回 404');
+
+    // 白名单上游经转发：桩掉上游 fetch，离线验证响应透传与 CORS
+    const target = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?board_type=hy2';
+    let seen = '';
+    globalThis.fetch = async (input, init) => {
+      const s = String(input);
+      if (s.startsWith(base)) return originalFetch(input, init); // 测试客户端访问本地转发服务
+      seen = s;
+      return new Response(JSON.stringify({ code: 0, msg: 'ok', data: { rank_list: [] } }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    res = await fetch(base + '/__api/eastmoney?url=' + encodeURIComponent(target));
+    eq(res.status, 200, '白名单上游经转发返回 200');
+    eq(res.headers.get('access-control-allow-origin'), '*', '转发响应带 CORS 头');
+    eq(seen, target, '转发到原样上游地址');
+    eq((await res.json()).code, 0, '响应内容原样透传');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await new Promise((resolve) => server.close(resolve));
   }
 }
 
@@ -2959,6 +3029,7 @@ async function main() {
     await testApiOffline();
     await testTencentOffline();
     await testRelayOffline();
+    await testVpsRelayOffline();
     if (live) { await testLive(); }
   } catch (e) {
     failed++;
