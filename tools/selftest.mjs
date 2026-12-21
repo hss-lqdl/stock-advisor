@@ -2472,6 +2472,7 @@ async function testTencentOffline() {
     near(moutai.f2, 1500, 1e-9, '降级快照现价来自腾讯 qt');
     near(moutai.f6, 1.8e9, 1e-3, '降级快照成交额来自腾讯 qt');
     eq(moutai.f14, 'MOUTAI', '降级快照名称来自腾讯');
+    eq(snap.every((r) => r._provider === 'tencent'), true, '降级快照行带 tencent 来源标记');
     eq(emHostsSeen.length > 0, true, '降级前确认尝试过东财生产镜像');
     eq(emHostsSeen.every((h) => h !== 'push2test.eastmoney.com'), true, '降级尝试不触碰 push2test 测试镜像');
 
@@ -2501,6 +2502,16 @@ async function testTencentOffline() {
     eq(idxs.length, 5, '冷却期内 fetchIndexes 走腾讯 qt 指数');
     eq(idxs.some((r) => r.f12 === '000001') && idxs.some((r) => r.f12 === '399001'),
       true, '指数列表含上证/深证');
+
+    // loadAll 锁定同源：即便全局冷却被重置（东财可用），source='tencent' 也必须走腾讯板块
+    A.resetSourceState();
+    const emHostsBeforeLocked = emHostsSeen.length;
+    const lockedBoards = await A.fetchBoards({ source: 'tencent' });
+    eq(lockedBoards.length, 2, 'source=tencent 锁定同源返回腾讯板块');
+    eq(lockedBoards.every((b) => b._provider === 'tencent' && String(b.f12).startsWith('pt')), true,
+      'source=tencent 锁定同源不混入东财 BK 板块');
+    eq(emHostsSeen.length, emHostsBeforeLocked, 'source=tencent 锁定同源不请求东财');
+    eq(A.activeDataSource(), 'eastmoney', '锁定同源不改变全局数据源状态');
 
     // 连续多次东财日 K 网络失败后整体降级
     A.resetSourceState();

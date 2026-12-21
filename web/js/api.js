@@ -703,7 +703,10 @@ async function fetchSnapshotEastmoney(opt = {}) {
 /** 板块列表（概念 + 行业合并）；东财不可用时降级到腾讯板块 */
 export async function fetchBoards(opt = {}) {
   const txOpt = { ...opt, limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) };
-  if (!emUsable()) return fetchTencentBoards(txOpt);
+  // opt.source === 'tencent'：调用方（loadAll）已确定快照来自备用源，强制同源，
+  // 不再看全局 emUsable() 状态——否则中途若有其他请求把东财标记为可用，
+  // 板块会走东财 BK 代码，与腾讯快照行（无 f100/f103）混源，主线匹配 0 只、候选全空。
+  if (opt.source === 'tencent' || !emUsable()) return fetchTencentBoards(txOpt);
   try {
     const boards = await fetchBoardsEastmoney(opt);
     markEmUp();

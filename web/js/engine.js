@@ -136,8 +136,11 @@ export async function loadAll(opt = {}) {
   onProgress({ phase: 'snapshot', pct: 40, text: `已获取 ${rows.length} 只股票` });
 
   // 2. 板块（必须在快照确定数据源之后串行拉取，保证快照与板块同源）
+  //    快照为腾讯备用源时显式锁定 source='tencent'：不论中途 emUsable() 如何变化，
+  //    板块都走腾讯 pt 代码，杜绝「腾讯快照 + 东财 BK 板块」混源导致候选为空。
+  const snapshotTencent = rows.some((r) => r && r._provider === 'tencent');
   onProgress({ phase: 'boards', pct: 42, text: '拉取概念与行业板块…' });
-  const boards = await fetchBoards({ limit: 6 });
+  const boards = await fetchBoards({ limit: 6, source: snapshotTencent ? 'tencent' : undefined });
   onProgress({ phase: 'boards', pct: 56, text: `已获取 ${boards.length} 个板块` });
 
   // 3. 指数 K 线 + 涨跌停池（并行）
@@ -269,6 +272,9 @@ export async function loadAll(opt = {}) {
   onProgress({ phase: 'kline', pct: 92, text: 'K 线就绪' });
 
   // 8. 落库
+  // 数据来源按本次实际用到的数据源标记（快照/板块任一来自腾讯即标 tencent），
+  // 不用 activeDataSource()：它可能被后续其他请求（如指数）翻转，导致标签与实际数据不符。
+  const usedTencent = snapshotTencent || boards.some((b) => b && b._provider === 'tencent');
   const state = {
     dateStr,
     rows,
@@ -285,7 +291,7 @@ export async function loadAll(opt = {}) {
     dtPool,
     klines: cached,
     settings,
-    dataSource: activeDataSource(),
+    dataSource: usedTencent ? 'tencent' : 'eastmoney',
     loadedAt: Date.now(),
     elapsed: Date.now() - t0,
   };

@@ -444,7 +444,10 @@ export async function fetchTencentSnapshot(opt = {}) {
   for (const rec of rankRows) {
     if (!rec || !/^(sh|sz)\d{6}$/.test(String(rec.code))) continue;   // 与东财 FS_ALL 一致，仅沪深
     const row = rankRowToEastmoney(rec);
-    if (row) rows.push(row);
+    if (row) {
+      row._provider = 'tencent';   // 标记来源，供 loadAll 锁定同源板块，避免快照/板块混源
+      rows.push(row);
+    }
   }
   if (!rows.length) throw new Error('腾讯全市场榜单没有可用股票');
 
