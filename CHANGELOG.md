@@ -6,6 +6,19 @@
 
 ---
 
+## v1.5.47 · 2026-12-21
+
+### 新增
+- 远程转发候选（`web/js/relay.js` + `config.js` 的 `REMOTE_RELAY_BASE`）：GitHub Pages 等纯静态站点下，腾讯 `proxy.finance.qq.com` 无 CORS 头的问题可通过远程转发服务解决（Cloudflare Worker 见 `cloudflare/`，Netlify Function 见 `netlify/`）；浏览器请求上游失败时按「本地同源转发 → 远程转发 → 公网同源探测」顺序尝试。
+- 公网部署且同源 `/__ping` 返回 `ok`（本地 `server.mjs` 或自建服务器）时自动启用同源 `/__api/eastmoney` 转发，不再限定私有/回环地址。
+
+### 验证
+- 新增 relay.js 转发候选（私有/公网/远程/`/__ping` 探测缓存/白名单）与腾讯接口经转发获取的离线回归测试。
+
+**版本** v1.5.47 · 2026-12-21
+
+---
+
 ## v1.5.46 · 2026-12-21
 
 ### 修复

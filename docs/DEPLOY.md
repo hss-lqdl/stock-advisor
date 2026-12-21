@@ -231,3 +231,22 @@ npm run publish
 - 站点根路径从 `/stock-advisor/` 变成 `/`。本项目所有资源都用相对路径（`./index.html`、`./sw.js`、`./`），
   **无需改任何代码**；Service Worker 的 scope 会自动跟随到新根目录。
 - 想撤回：删掉 `web/CNAME` 重新发布，再到 Settings → Pages 把 Custom domain 清空。
+
+---
+
+## 八、纯静态站点 + 远程转发（腾讯备用源）
+
+GitHub Pages 是纯静态托管，浏览器直连腾讯 `proxy.finance.qq.com`（全市场快照、板块、日 K、分时）
+会被 CORS 拦截；只有 `qt.gtimg.cn`（支持 CORS）能直连。东方财富不可用时，线上站点要完整走通
+腾讯备用源，需要一个远程转发服务，把下列地址填入 `web/js/config.js` 的 `REMOTE_RELAY_BASE`：
+
+- 接口约定：`GET <base>/__api/eastmoney?url=<encodeURIComponent(上游URL)>`（白名单与本地 `server.mjs` 一致）
+- 两种现成实现（任选其一，本仓库已包含代码）：
+  - **Cloudflare Worker**：`cloudflare/relay-worker.js` + `cloudflare/wrangler.toml`
+    （`cd cloudflare && npx wrangler login && npx wrangler deploy` → 得到 `https://stock-advisor-relay.<子域>.workers.dev`）
+  - **Netlify Function**：`netlify/functions/relay.mjs` + `netlify/public/`
+    （`npx netlify-cli login && npx netlify-cli deploy --prod --dir=netlify/public` → 得到 `https://<站点>.netlify.app`）
+- **网络可达性提醒**：国内网络实测 `*.workers.dev` / `*.pages.dev` 不可达；`*.netlify.app` 从北京阿里云主机可达。
+  Cloudflare 方案需绑定自有域名才能在国内稳定访问，否则优先 Netlify 或直接部署 `server.mjs`。
+- 填好 `REMOTE_RELAY_BASE` 后按第二节重新发布（版本号需 bump），今日页底部在备用源生效时显示「数据来源：腾讯行情（备用源）」。
+- 浏览器请求上游失败时的转发顺序：私有/回环地址（本地 `server.mjs`）→ 远程转发（`REMOTE_RELAY_BASE`）→ 公网同源 `/__ping` 探测成功时走同源转发。

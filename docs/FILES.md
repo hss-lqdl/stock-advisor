@@ -89,6 +89,9 @@ and `.server_url` are local/ignored artifacts; they are not release files.
 | `web/` | 可独立托管的静态 PWA；不需要构建步骤 |
 | `web/js/api.js` | 行情请求、重试、分页与数据解析；东财不可达时自动降级备用源 |
 | `web/js/tencent-source.js` | 腾讯行情备用源（快照 / 板块 / 日 K / 分时）与板块归属回填 |
+| `web/js/relay.js` | 同源 / 远程转发（Worker、Netlify Function）候选地址解析 |
+| `cloudflare/` | 远程行情转发：Cloudflare Worker（`relay-worker.js` + `wrangler.toml`） |
+| `netlify/functions/relay.mjs` | 远程行情转发：Netlify Function（v2）版本 |
 | `web/js/store.js` | IndexedDB 持久化 |
 | `web/js/engine.js` | 行情加载、股票池与分析流程 |
 | `web/js/main.js` | 应用状态、启动、刷新、页面编排 |

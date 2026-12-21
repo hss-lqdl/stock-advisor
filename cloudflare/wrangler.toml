@@ -1,0 +1,8 @@
+# Cloudflare Worker：选股助手远程行情转发（仅白名单上游）
+# 部署：cd cloudflare && npx wrangler login && npx wrangler deploy
+# 部署成功后把 https://stock-advisor-relay.<你的子域>.workers.dev 填入
+# web/js/config.js 的 REMOTE_RELAY_BASE
+name = "stock-advisor-relay"
+main = "relay-worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true

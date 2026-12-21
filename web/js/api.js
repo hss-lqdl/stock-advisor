@@ -11,6 +11,7 @@ import {
   fetchTencentMinute, fetchTencentServerClock, enrichTencentMembership,
   parseTencentKlineRows,
 } from './tencent-source.js';
+import { relayCandidates } from './relay.js';
 
 export { enrichTencentMembership, parseTencentKlineRows };
 
@@ -299,11 +300,11 @@ export async function getJSON(url, opts = {}) {
     } catch (e) {
       markHost(hostOf(tryUrl), false);
       lastErr = e;
-      // Fetch 网络失败时仅额外尝试一次本地转发/JSONP，不占用镜像重试预算。
+      // Fetch 网络失败时仅额外尝试本地转发/远程转发/JSONP，不占用镜像重试预算。
       if (attempt === 0 && isNetworkError(e)) {
         fallbackAttempted = true;
-        const proxyUrl = localEastmoneyProxyURL(tryUrl);
-        if (proxyUrl) {
+        const relayUrls = await eastmoneyRelayURLs(tryUrl);
+        for (const proxyUrl of relayUrls) {
           try {
             const data = await fetchJSON(proxyUrl, timeout);
             markHost(hostOf(tryUrl), true);
@@ -342,25 +343,16 @@ function isNetworkError(e) {
   return /Failed to fetch|NetworkError|load failed|other side closed|ECONNRESET|ECONNREFUSED|UND_ERR/i.test(msg);
 }
 
-function localEastmoneyProxyURL(url) {
-  if (typeof window === 'undefined' || !window.location) return '';
-  const { hostname, origin } = window.location;
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  const isPrivateIPv4 = /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  const isLoopback = host === 'localhost' || host === '::1' || /^127\./.test(host);
-  if (!origin || (!isPrivateIPv4 && !isLoopback)) return '';
+/** 东财行情上游允许转发的地址（须 https 且为东财域名） */
+function isEastmoneyUpstream(target) {
+  return target.protocol === 'https:' && target.hostname.endsWith('.eastmoney.com');
+}
 
-  try {
-    const target = new URL(url);
-    if (target.protocol !== 'https:' || !target.hostname.endsWith('.eastmoney.com')) return '';
-    const proxy = new URL('/__api/eastmoney', origin);
-    proxy.searchParams.set('url', target.href);
-    return proxy.href;
-  } catch (error) {
-    return '';
-  }
+/** 东财请求失败时可用的转发地址（本地同源 / 远程转发，按优先级） */
+async function eastmoneyRelayURLs(url) {
+  let target;
+  try { target = new URL(url); } catch (error) { return []; }
+  try { return await relayCandidates(target, isEastmoneyUpstream); } catch (error) { return []; }
 }
 
 async function fetchJSON(url, timeout) {

@@ -2541,6 +2541,100 @@ async function testTencentOffline() {
 }
 
 /* ============================================================
+   第 8.6 组：同源 / 远程转发候选（离线）
+   ============================================================ */
+
+async function testRelayOffline() {
+  const R = await import(url('relay.js') + '?relay-test');
+  const T = await import(url('tencent-source.js'));
+  describe('relay.js · 同源/远程转发候选');
+
+  const target = new URL('https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?board_type=hy2&sort_type=priceRatio');
+  const built = R.buildRelayURL('https://relay.example.workers.dev', target);
+  eq(built, 'https://relay.example.workers.dev/__api/eastmoney?url=' + encodeURIComponent(target.href),
+    '转发地址拼接为 <base>/__api/eastmoney?url=');
+  eq(R.buildRelayURL('not-a-url', target), '', '非法基地址返回空串');
+  ok(R.isPrivateHost('192.168.1.238') && R.isPrivateHost('127.0.0.1') && R.isPrivateHost('localhost')
+    && !R.isPrivateHost('hss-lqdl.github.io'), '私有/回环主机判断正确');
+
+  const allow = (u) => u.hostname.endsWith('qq.com') || u.hostname === 'qt.gtimg.cn';
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  let fetchCalls = [];
+  try {
+    globalThis.fetch = async (input) => { fetchCalls.push(String(input)); throw new Error('should not fetch'); };
+    globalThis.window = { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765' } };
+    R.resetRelayState();
+
+    let list = await R.relayCandidates(target, allow);
+    eq(list.length, 1, '私有地址：仅同源转发');
+    ok(list[0].startsWith('http://127.0.0.1:8765/__api/eastmoney?url='), '同源转发指向 /__api/eastmoney');
+    eq(fetchCalls.length, 0, '私有地址不发 /__ping 探测');
+
+    list = await R.relayCandidates(target, allow, { remoteBase: 'https://relay.example.workers.dev' });
+    eq(list.length, 2, '私有地址 + 远程转发：按优先级返回两个候选');
+    ok(list[1].startsWith('https://relay.example.workers.dev/__api/eastmoney?url='), '远程转发候选在第二位');
+
+    globalThis.window = { location: { hostname: 'hss-lqdl.github.io', origin: 'https://hss-lqdl.github.io' } };
+    R.resetRelayState();
+    list = await R.relayCandidates(target, allow, { remoteBase: 'https://relay.example.workers.dev' });
+    eq(list.length, 1, '公网静态站点配置远程转发后只走远程');
+    ok(list[0].startsWith('https://relay.example.workers.dev/__api/eastmoney?url='), '公网站点使用远程转发地址');
+    eq(fetchCalls.length, 0, '配置远程转发时不发探测请求');
+
+    // 未配置远程转发：公网站点探测 /__ping
+    globalThis.fetch = async (input) => { fetchCalls.push(String(input)); return new Response('Not Found', { status: 404 }); };
+    R.resetRelayState();
+    fetchCalls = [];
+    list = await R.relayCandidates(target, allow);
+    eq(list.length, 0, '公网静态站点 /__ping 404 时不启用同源转发');
+    ok(fetchCalls.length === 1 && fetchCalls[0] === 'https://hss-lqdl.github.io/__ping', '公网地址只探测一次 /__ping');
+    await R.relayCandidates(target, allow);
+    eq(fetchCalls.length, 1, '/__ping 探测结果被缓存');
+
+    // 公网部署自带 server.mjs（/__ping 返回 ok）→ 同源转发
+    globalThis.fetch = async (input) => { fetchCalls.push(String(input)); return new Response('ok', { status: 200 }); };
+    R.resetRelayState();
+    fetchCalls = [];
+    list = await R.relayCandidates(target, allow);
+    ok(list.length === 1 && list[0].startsWith('https://hss-lqdl.github.io/__api/eastmoney?url='),
+      '公网部署 /__ping ok 时启用同源转发');
+
+    // 白名单 / 协议过滤
+    R.resetRelayState();
+    eq((await R.relayCandidates(new URL('http://proxy.finance.qq.com/x'), allow)).length, 0, '非 https 上游不生成转发地址');
+    globalThis.window = { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765' } };
+    eq((await R.relayCandidates(target, () => false)).length, 0, '不在白名单的上游不生成转发地址');
+
+    // 私有地址下腾讯接口直连失败（CORS）→ 自动走同源转发
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.hostname === 'proxy.finance.qq.com') throw new TypeError('Failed to fetch');
+      if (u.pathname === '/__api/eastmoney') {
+        const inner = new URL(u.searchParams.get('url'));
+        if (inner.pathname.endsWith('/pt/getRank')) {
+          const type = inner.searchParams.get('board_type');
+          const rec = type === 'hy2'
+            ? { code: 'pt01801125', name: 'BAIJIU', zxj: '1000', zdf: '1.5', zgb: '5/19', zljlr: '120', zdf_d5: '2.1' }
+            : { code: 'pt02041322', name: 'VPN', zxj: '900', zdf: '3.2', zgb: '10/20', zljlr: '300', zdf_d5: '4.4' };
+          return new Response(JSON.stringify({ code: 0, data: { total: 1, rank_list: [rec] } }), { status: 200 });
+        }
+      }
+      throw new Error('Unexpected request: ' + u.href);
+    };
+    const boards = await T.fetchTencentBoards({ limit: 1 });
+    eq(boards.length, 2, '腾讯接口直连失败（CORS）时自动经同源转发获取板块');
+    ok(boards.some((b) => b.f12 === 'pt02041322') && boards.some((b) => b.f12 === 'pt01801125'),
+      '转发返回的板块正确解析');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    R.resetRelayState();
+  }
+}
+
+/* ============================================================
    第 9 组：在线端到端（--live）
    ============================================================ */
 
@@ -2864,6 +2958,7 @@ async function main() {
     await testBacktest();
     await testApiOffline();
     await testTencentOffline();
+    await testRelayOffline();
     if (live) { await testLive(); }
   } catch (e) {
     failed++;

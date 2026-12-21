@@ -16,6 +16,8 @@
    纯解析函数均为无副作用纯函数，可在 Node 中直接测试。
    ============================================================ */
 
+import { relayCandidates } from './relay.js';
+
 const RANK_BASE = 'https://proxy.finance.qq.com/cgi/cgi-bin/rank';
 const STOCK_APP = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app';
 const QT_BASE = 'https://qt.gtimg.cn';
@@ -46,27 +48,9 @@ export function symFromSecid(secid) {
   return (mkt === '1' ? 'sh' : 'sz') + code;
 }
 
-/** 本地同源转发地址（仅私有/回环地址且主机在白名单内） */
-function relayURL(url) {
-  if (typeof window === 'undefined' || !window.location) return '';
-  const { hostname, origin } = window.location;
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  const isPrivateIPv4 = /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  const isLoopback = host === 'localhost' || host === '::1' || /^127\./.test(host);
-  if (!origin || (!isPrivateIPv4 && !isLoopback)) return '';
-  try {
-    const target = new URL(url);
-    if (target.protocol !== 'https:') return '';
-    const okHost = target.hostname === 'proxy.finance.qq.com' || target.hostname === 'qt.gtimg.cn';
-    if (!okHost) return '';
-    const proxy = new URL('/__api/eastmoney', origin);
-    proxy.searchParams.set('url', target.href);
-    return proxy.href;
-  } catch (e) {
-    return '';
-  }
+/** 腾讯备用源允许转发的上游主机（远程转发端同样按此白名单校验） */
+function isTencentUpstream(target) {
+  return target.hostname === 'proxy.finance.qq.com' || target.hostname === 'qt.gtimg.cn';
 }
 
 async function fetchBytes(url, timeout) {
@@ -89,14 +73,23 @@ async function fetchBytes(url, timeout) {
   }
 }
 
-/** 先直连，失败（多为 CORS）再走本地同源转发 */
+/** 先直连，失败（多为 CORS）再依次走本地同源转发 / 远程转发 */
 async function fetchBytesWithRelay(url, timeout = DEFAULT_TIMEOUT) {
   try {
     return await fetchBytes(url, timeout);
   } catch (e) {
-    const relay = relayURL(url);
-    if (!relay) throw e;
-    return await fetchBytes(relay, timeout);
+    let target;
+    try { target = new URL(url); } catch (err) { throw e; }
+    const relays = await relayCandidates(target, isTencentUpstream);
+    let lastError = e;
+    for (const relay of relays) {
+      try {
+        return await fetchBytes(relay, timeout);
+      } catch (relayError) {
+        lastError = relayError;
+      }
+    }
+    throw lastError;
   }
 }
 
