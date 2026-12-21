@@ -326,7 +326,8 @@ server {
 
 客户端侧配套（v1.5.49）：`TENCENT_CONCURRENCY = 24`（仅腾讯备用源路径；东财路径仍为 6；`qt.gtimg.cn` 直连报价限制 8 并发）；
 日 K / 指数 K 优先直连 `web.ifzq.gtimg.cn/appstock/app/newfqkline/get`（CORS `*`，10 字段含成交额）并回退转发端点；
-`proxy.finance.qq.com` 有转发候选时跳过必败直连；板块成分 60 秒内存缓存；快照与板块并行拉取；东财冷却截止时间持久化到 `localStorage`。
+`proxy.finance.qq.com` 有转发候选时跳过必败直连；板块成分 60 秒内存缓存；东财冷却截止时间持久化到 `localStorage`。
+注意：快照与板块必须串行（先快照、确定数据源后再拉板块），不要并行发起，否则可能快照走腾讯、板块走东财导致数据源混用、候选为空。
 
 **注意**：
 - IP 证书有效期约 6 天（Let's Encrypt shortlived profile），依赖 `~/.acme.sh/acme.sh --cron` 定时任务自动续期；

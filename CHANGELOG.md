@@ -6,6 +6,15 @@
 
 ---
 
+## v1.5.50 · 2026-12-21
+
+### 修复
+- **修复 v1.5.49 引入的「快照与板块并行拉取」竞态**：两者同时发起时，快照可能降级到腾讯（`getBoardRankList`），板块却走了东财（`BK` 代码）并成功返回；快照与板块不同源，导致腾讯快照行没有 `f100/f103` 板块归属、`enrichTencentMembership` 被跳过，主线匹配 0 只、候选标的为空。现已恢复「先快照、确定数据源后再串行拉板块」的顺序（同时修正 `markEmUp` 被板块成功拉回冷却状态的问题）。
+
+**版本** v1.5.50 · 2026-12-21
+
+---
+
 ## v1.5.49 · 2026-12-21
 
 ### 性能优化（腾讯备用源模式下首次加载约 2 分钟 → 大幅缩短，不删减任何数据/功能）
@@ -14,7 +23,7 @@
 - **跳过必败直连**：`proxy.finance.qq.com` 无 CORS 头，有转发候选时直接走转发（直连仅作最后兜底），省去每次 ~90ms 的无效直连；`qt.gtimg.cn` 仍直连优先。
 - **日 K / 指数 K 直连**：改用 `web.ifzq.gtimg.cn/appstock/app/newfqkline/get`（带 `Access-Control-Allow-Origin: *`，10 字段含成交额，与转发端点数据一致），直连失败再回退经转发的 `proxy.finance.qq.com/ifzqgtimg/.../newfqkline/get`；首次加载 180 只 K 线不再绕行美国 VPS。
 - **板块成分 60 秒内存缓存**：`enrichTencentMembership` 回填归属时拉过的板块成分，主线 Top 板块 `fetchBoardConstituents` 直接复用；每次 `loadAll` 开始时清空（`clearTencentCache`）。
-- **快照与板块并行拉取**：`loadAll` 中 `fetchBoards` 与 `fetchSnapshot` 同时发起，隐藏板块拉取耗时。
+- ~~**快照与板块并行拉取**~~（v1.5.50 已回退：会导致两源混用、候选为空）。
 - **东财冷却期跨刷新持久化**：`localStorage['sa_em_down_until']` 记录冷却截止时间，刷新/重开页面若仍在 3 分钟冷却期内直接走腾讯备用源，不再每次冷启动先撞一轮必败的东财镜像；冷却到期后照常重新探测东财。
 
 ### 验证
