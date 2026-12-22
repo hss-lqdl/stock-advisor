@@ -179,46 +179,80 @@ function boardRankUrl(boardType, offset, count) {
 /**
  * 翻完一张腾讯榜单。按价格类会变的列排序时，相邻页重叠 20% 防漏；
  * 一遍不完整（found < total）再重扫，最多 3 遍。
+ *
+ * 容错（v1.5.53）：线上实测腾讯榜单接口偶发返回「别的榜单」——全市场榜单（aStock，
+ * 请求 count=200）收到 100 条 + total 124（与行业板块 hy2 的总数一致），随后被完整性
+ * 检查判为「腾讯全市场榜单分页不完整：100/124」，整次刷新直接失败。现在：
+ *   - opt.validCode（该榜单应有的代码格式）：混入的其它榜单行（如 pt 板块代码）直接丢弃；
+ *   - 首屏条数 < min(pageSize, total)（请求 200 条却只给 100 条）视为异常响应，
+ *     不合并、退避后重拉首屏（每轮最多 2 次，最多 3 轮）；
+ *   - total 小于单步长（offsets 为空）但 found < total 时不再 break 退出重试循环。
  * @returns {Promise<{total:number, rows:Array}>}
  */
 async function fetchRankPages(buildUrl, pageSize, what, opt = {}) {
   const limit = Math.max(1, opt.limit || TENCENT_CONCURRENCY);
   const step = Math.max(1, Math.floor(pageSize * 0.8));
+  const validCode = opt.validCode || null;
+  const acceptRow = (rec) => !!(rec && rec.code && (!validCode || validCode.test(String(rec.code))));
   const found = new Map();
   let total = 0;
+  let lastProblem = '';
 
-  for (let pass = 0; pass < 3; pass++) {
+  const fetchFirstPage = async () => {
     const first = await fetchJSONTencent(buildUrl(0, pageSize));
     if (!first || first.code !== 0 || !first.data || !Array.isArray(first.data.rank_list)) {
       throw new Error(`腾讯${what}接口返回异常`);
     }
-    total = Number(first.data.total) || first.data.rank_list.length;
-    for (const rec of first.data.rank_list) {
-      if (rec && rec.code) found.set(String(rec.code), rec);
+    const list = first.data.rank_list.filter(acceptRow);
+    const t = Number(first.data.total) || list.length;
+    if (!t || !list.length || list.length < Math.min(pageSize, t)) {
+      throw new Error(`腾讯${what}首屏数据异常（${list.length}/${t}）`);
     }
+    return { list, total: t };
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    let page0 = null;
+    for (let attempt = 0; attempt < 2 && !page0; attempt++) {
+      try {
+        page0 = await fetchFirstPage();
+      } catch (e) {
+        lastProblem = String(e && e.message || e);
+        if (attempt === 0) await sleep(300);
+      }
+    }
+    if (!page0) {
+      // 首屏不可信：丢弃本次响应，不把残缺行并进 found
+      await sleep(300 + pass * 400);
+      continue;
+    }
+    total = page0.total;
+    for (const rec of page0.list) found.set(String(rec.code), rec);
     const offsets = [];
     for (let off = step; off < total; off += step) offsets.push(off);
-    if (!offsets.length) break;
-    let done = 0;
-    await pool(offsets.map((off) => async () => {
-      try {
-        const j = await fetchJSONTencent(buildUrl(off, pageSize));
-        const list = j && j.code === 0 && j.data && Array.isArray(j.data.rank_list) ? j.data.rank_list : [];
-        for (const rec of list) {
-          if (rec && rec.code) found.set(String(rec.code), rec);
+    if (offsets.length) {
+      let done = 0;
+      await pool(offsets.map((off) => async () => {
+        try {
+          const j = await fetchJSONTencent(buildUrl(off, pageSize));
+          const list = j && j.code === 0 && j.data && Array.isArray(j.data.rank_list) ? j.data.rank_list : [];
+          for (const rec of list) {
+            if (acceptRow(rec)) found.set(String(rec.code), rec);
+          }
+        } catch (e) {
+          /* 本轮缺页，交给完整性检查重扫 */
+        } finally {
+          done++;
+          if (opt.onPage) {
+            try { opt.onPage(done + 1, offsets.length + 1, found.size); } catch (e) { /* ignore */ }
+          }
         }
-      } catch (e) {
-        /* 本轮缺页，交给完整性检查重扫 */
-      } finally {
-        done++;
-        if (opt.onPage) {
-          try { opt.onPage(done + 1, offsets.length + 1, found.size); } catch (e) { /* ignore */ }
-        }
-      }
-    }), limit);
+      }), limit);
+    }
     if (!total || found.size >= total) return { total, rows: Array.from(found.values()) };
     await sleep(300 + pass * 400);
   }
+  if (lastProblem && (!total || found.size < total)) throw new Error(lastProblem);
   if (total && found.size < total) {
     throw new Error(`腾讯${what}分页不完整：${found.size}/${total}`);
   }
@@ -438,7 +472,7 @@ export async function fetchTencentSnapshot(opt = {}) {
     (offset, count) => rankListUrl('aStock', offset, count),
     200,
     '全市场榜单',
-    { limit, onPage: opt.onPage },
+    { limit, onPage: opt.onPage, validCode: /^(sh|sz|bj)\d{6}$/ },
   );
   const rows = [];
   for (const rec of rankRows) {
@@ -476,8 +510,8 @@ export async function fetchTencentSnapshot(opt = {}) {
 export async function fetchTencentBoards(opt = {}) {
   const limit = opt.limit || TENCENT_CONCURRENCY;
   const [indu, concept] = await Promise.all([
-    fetchRankPages((offset, count) => boardRankUrl('hy2', offset, count), 100, '行业板块', { limit }),
-    fetchRankPages((offset, count) => boardRankUrl('gn', offset, count), 100, '概念板块', { limit }),
+    fetchRankPages((offset, count) => boardRankUrl('hy2', offset, count), 100, '行业板块', { limit, validCode: /^pt[0-9A-Za-z]+$/ }),
+    fetchRankPages((offset, count) => boardRankUrl('gn', offset, count), 100, '概念板块', { limit, validCode: /^pt[0-9A-Za-z]+$/ }),
   ]);
   const out = [];
   for (const rec of concept.rows) {
@@ -504,7 +538,7 @@ async function fetchBoardMemberRankRows(boardCode, innerLimit = 2) {
     (offset, count) => rankListUrl(code, offset, count),
     200,
     '板块成分',
-    { limit: innerLimit },
+    { limit: innerLimit, validCode: /^(sh|sz|bj)\d{6}$/ },
   );
   boardMemberCache.set(code, { at: Date.now(), rows });
   return rows;

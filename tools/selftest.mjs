@@ -3114,6 +3114,86 @@ async function testLiveLate(pool, ml, qualified, rows, ztPool, dtPool, mkt) {
 }
 
 /* ============================================================
+   第 8.7 组：腾讯榜单首屏偶发残缺/串榜单的容错（离线）
+   ============================================================ */
+
+async function testTencentRankResilience() {
+  const T = await import(url('tencent-source.js'));
+  describe('tencent-source.js · 榜单首屏异常自动重试');
+
+  const originalFetch = globalThis.fetch;
+  const stockRow = (code) => ({
+    code, name: 'X', zxj: '10', zdf: '1', volume: '1000', turnover: '1000', hsl: '1',
+    pe_ttm: '10', lb: '1', zsz: '10', ltsz: '10', pn: '1', zljlr: '10',
+  });
+  const json = (obj) => new Response(JSON.stringify(obj), { status: 200 });
+  const goodFirst = () => json({ code: 0, data: { total: 2, rank_list: [stockRow('sh600519'), stockRow('sz000001')] } });
+
+  try {
+    // 1) 首屏返回了「行业板块」响应（100 条 pt 代码 + total 124）→ 丢弃并重拉成功
+    let aStockCalls = 0;
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.includes('/rank/hs/getBoardRankList') && u.searchParams.get('board_code') === 'aStock') {
+        aStockCalls++;
+        if (aStockCalls === 1) {
+          return json({ code: 0, data: { total: 124, rank_list: Array.from({ length: 100 }, (_, i) => stockRow('pt0180' + String(i).padStart(4, '0'))) } });
+        }
+        return goodFirst();
+      }
+      return new Response('', { status: 200 });
+    };
+    const snap1 = await T.fetchTencentSnapshot({ limit: 4 });
+    eq(snap1.length, 2, '首屏串入板块响应（100/124）时自动重试，快照恢复');
+    eq(aStockCalls, 2, '串榜单首屏被丢弃后只重拉一次首屏');
+    eq(snap1.every((r) => r._provider === 'tencent'), true, '重试后的快照行仍带 tencent 来源标记');
+
+    // 2) 首屏只有 1 条有效行但 total=3（请求 200 条却只给 1 条）→ 视为残缺并重拉成功
+    let shortCalls = 0;
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.includes('/rank/hs/getBoardRankList') && u.searchParams.get('board_code') === 'aStock') {
+        shortCalls++;
+        if (shortCalls === 1) return json({ code: 0, data: { total: 3, rank_list: [stockRow('sh600519')] } });
+        return goodFirst();
+      }
+      return new Response('', { status: 200 });
+    };
+    const snap2 = await T.fetchTencentSnapshot({ limit: 4 });
+    eq(snap2.length, 2, '首屏条数少于 min(pageSize,total) 时自动重试，快照恢复');
+    eq(shortCalls, 2, '残缺首屏重拉一次即成功');
+
+    // 3) 持续返回异常首屏 → 重试耗尽后抛出明确错误，不返回残缺数据
+    let alwaysBad = 0;
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.includes('/rank/hs/getBoardRankList') && u.searchParams.get('board_code') === 'aStock') {
+        alwaysBad++;
+        return json({ code: 0, data: { total: 124, rank_list: Array.from({ length: 100 }, (_, i) => stockRow('pt0180' + String(i).padStart(4, '0'))) } });
+      }
+      return new Response('', { status: 200 });
+    };
+    let err3 = null;
+    try { await T.fetchTencentSnapshot({ limit: 4 }); } catch (e) { err3 = e; }
+    ok(err3 && /首屏数据异常/.test(err3.message), '持续异常首屏最终抛出首屏数据异常');
+    ok(alwaysBad >= 4, '异常首屏经过多轮重试才放弃');
+
+    // 4) 业务行过滤：正常页中混入非股票代码行会被丢弃，不计入完整性
+    globalThis.fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname.includes('/rank/hs/getBoardRankList') && u.searchParams.get('board_code') === 'aStock') {
+        return json({ code: 0, data: { total: 2, rank_list: [stockRow('sh600519'), stockRow('sz000001'), stockRow('pt02041322')] } });
+      }
+      return new Response('', { status: 200 });
+    };
+    const snap4 = await T.fetchTencentSnapshot({ limit: 4 });
+    eq(snap4.length, 2, '混入的板块代码行不计入快照');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+/* ============================================================
    主流程
    ============================================================ */
 
@@ -3140,6 +3220,7 @@ async function main() {
     await testApiOffline();
     await testTencentOffline();
     await testRelayOffline();
+    await testTencentRankResilience();
     await testVpsRelayOffline();
     if (live) { await testLive(); }
   } catch (e) {
