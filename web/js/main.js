@@ -19,14 +19,21 @@ import {
   $, el, toast, showProgress, hideProgress, openSheet, closeSheet,
   copyText, nowHHMMSS, fmtInt, fmtPctRaw, updown,
 } from './ui.js';
-import { createStockCharts } from './stock-charts.js';
 import { FACTOR_LABELS, factorLabel, getStrategy, strategyFilter } from './strategy.js';
 import { TAIL_WINDOW_TEXT } from './constants.js';
 import { renderToday, updateTodayDataStatus } from './views/today.js';
-import { renderMainline } from './views/mainline.js';
-import { renderPicks } from './views/picks.js';
-import { renderPositions } from './views/positions.js';
-import { renderSettings } from './views/settings.js';
+// 其余 Tab 的视图 / 个股图表改为首次进入时按需加载（懒加载），
+// 首屏只需要「今日」这一屏，减少打开页面时要下载和解析的 JS（见 VIEW_LOADERS）。
+
+/** 懒加载视图：首次切换到该 Tab 时再 import，加载后缓存模块引用 */
+const VIEW_LOADERS = {
+  mainline: () => import('./views/mainline.js'),
+  picks: () => import('./views/picks.js'),
+  positions: () => import('./views/positions.js'),
+  settings: () => import('./views/settings.js'),
+};
+const views = {};
+const viewLoading = {};
 
 /* ---------------- 全局状态 ---------------- */
 
@@ -68,6 +75,7 @@ async function boot() {
 
   // 1) 先用本地缓存秒开（A2：冷启动 ≤8 秒出首屏）
   const restored = await restoreSlim();
+  let skipRefresh = false;
   if (restored) {
     try {
       if (await hydrateMainlineStocks(S.result)) saveSlim();
@@ -76,32 +84,58 @@ async function boot() {
     }
     render();
     updateBadge();
-    hideBoot('已载入上次结果，正在后台刷新…');
+    skipRefresh = shouldSkipAutoRefresh(S.result);
+    hideBoot(skipRefresh ? '已载入本地结果' : '已载入上次结果，正在后台刷新…');
+  } else {
+    // 没有本地缓存：直接撤掉全屏启动屏，先显示骨架屏（顶栏进度条继续提示加载进度），
+    // 让界面立即可见可交互，不再盯着一个全屏转圈等全部数据回来。
+    hideBoot();
   }
 
-  // 2) 后台全量刷新
-  //    网络极差时（实测东财限流会连续失败数百次）全量刷新可能拖过几分钟。
-  //    不能让启动屏一直挡着：超时后先放行首屏，刷新继续在后台跑完。
-  //    宁可先给用户一个可交互的界面，也不要让他盯着永远转不完的启动屏。
-  const BOOT_GATE_MS = 45000;
-  let gateTimer = null;
-  const gate = new Promise((res) => {
-    gateTimer = setTimeout(() => res('timeout'), BOOT_GATE_MS);
-  });
-  const done = await Promise.race([
-    reload({ silent: !!restored }).then(() => 'done'),
-    gate,
-  ]);
-  clearTimeout(gateTimer);
+  if (!skipRefresh) {
+    // 2) 后台全量刷新
+    //    网络极差时（实测东财限流会连续失败数百次）全量刷新可能拖过几分钟。
+    //    不能让启动屏一直挡着：超时后先放行首屏，刷新继续在后台跑完。
+    //    宁可先给用户一个可交互的界面，也不要让他盯着永远转不完的启动屏。
+    const BOOT_GATE_MS = 45000;
+    let gateTimer = null;
+    const gate = new Promise((res) => {
+      gateTimer = setTimeout(() => res('timeout'), BOOT_GATE_MS);
+    });
+    const done = await Promise.race([
+      reload({ silent: !!restored }).then(() => 'done'),
+      gate,
+    ]);
+    clearTimeout(gateTimer);
 
-  if (done === 'timeout') {
-    // 启动屏先撤掉，界面照常可用（骨架屏 + 顶部进度条仍在提示在加载）
-    hideBoot('网络较慢，数据仍在后台加载…');
-    if (!S.result) render();
-    toast('网络较慢，数据仍在后台加载…');
+    if (done === 'timeout') {
+      // 启动屏先撤掉，界面照常可用（骨架屏 + 顶部进度条仍在提示在加载）
+      hideBoot('网络较慢，数据仍在后台加载…');
+      if (!S.result) render();
+      toast('网络较慢，数据仍在后台加载…');
+    }
   }
 
   setupTail();
+}
+
+/**
+ * 打开页面时是否跳过自动全量刷新（直接用本地缓存）：
+ * - 3 分钟内刚刷新过（非尾盘窗口）：直接用；
+ * - 当天已收盘 / 周末：行情不再变化，当天加载过的结果直接复用；
+ * 手动点右上角刷新按钮随时可以重新全量拉取。
+ */
+function shouldSkipAutoRefresh(result) {
+  if (!result) return false;
+  const loadedAt = Number(result.loadedAt) || 0;
+  if (!loadedAt) return false;
+  const now = new Date();
+  const phase = marketPhase(now);
+  const age = Date.now() - loadedAt;
+  if (age >= 0 && age < 3 * 60 * 1000 && phase !== 'tail') return true;
+  const sameDay = ymd(new Date(loadedAt)) === ymd(now);
+  if (sameDay && (phase === 'closed' || phase === 'weekend')) return true;
+  return false;
 }
 
 /** 从 IndexedDB 恢复上次的精简结果 */
@@ -284,20 +318,37 @@ function render() {
   try {
     if (S.tab === 'today') {
       renderToday($('#todayContent'), { ...base, indexes: S.indexes });
-    } else if (S.tab === 'mainline') {
-      renderMainline($('#mainlineContent'), base);
-    } else if (S.tab === 'picks') {
-      renderPicks($('#picksContent'), base);
-    } else if (S.tab === 'positions') {
-      renderPositions($('#positionsContent'), {
+      return;
+    }
+    const tab = S.tab;
+    const loader = VIEW_LOADERS[tab];
+    if (!loader) return;
+    const mod = views[tab];
+    if (!mod) {
+      // 首次进入该 Tab：按需加载视图模块，加载完成后若仍停留在该 Tab 再渲染
+      if (!viewLoading[tab]) {
+        viewLoading[tab] = loader()
+          .then((m) => { views[tab] = m; return m; })
+          .catch((e) => { console.error('加载视图失败', tab, e); return null; })
+          .finally(() => { viewLoading[tab] = null; });
+      }
+      viewLoading[tab].then((m) => { if (m && S.tab === tab) render(); });
+      return;
+    }
+    if (tab === 'mainline') {
+      mod.renderMainline($('#mainlineContent'), base);
+    } else if (tab === 'picks') {
+      mod.renderPicks($('#picksContent'), base);
+    } else if (tab === 'positions') {
+      mod.renderPositions($('#positionsContent'), {
         result: S.result,
         state: S.state,
         quotes: S.quotes,
         onReload: base.onReload,
         onChanged: () => { refreshPositionsTab(); },
       }).catch((e) => console.error(e));
-    } else if (S.tab === 'settings') {
-      renderSettings($('#settingsContent'), {
+    } else if (tab === 'settings') {
+      mod.renderSettings($('#settingsContent'), {
         result: S.result,
         state: S.state,
         onReload: () => reload({}),
@@ -575,6 +626,7 @@ async function openStock(code) {
     ]));
   }
 
+  const { createStockCharts } = await import('./stock-charts.js');
   const charts = createStockCharts({
     dailyKline: kl,
     dailyError,
@@ -747,7 +799,7 @@ function registerSW() {
     location.reload();
   });
 
-  navigator.serviceWorker.register('./sw.js').then((reg) => {
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
     // 已有 waiting 的新版本：直接让它接管
     if (reg.waiting) {
       reg.waiting.postMessage({ type: 'SKIP_WAITING' });

@@ -5,7 +5,7 @@
 import {
   fetchSnapshot, fetchBoards, fetchBoardConstituents, fetchIndexKline, fetchLimitPool,
   fetchQuotes, fetchKlines, ymd, klineQuality, F_SNAP_LITE, enrichTencentMembership,
-  activeDataSource, TENCENT_CONCURRENCY, clearTencentCache,
+  activeDataSource, TENCENT_CONCURRENCY, clearTencentCache, isEastmoneyUsable,
 } from './api.js';
 import {
   buildUniverse, normalizeStock, poolToMap, limitPrices, cloneStats,
@@ -108,12 +108,17 @@ export async function loadAll(opt = {}) {
   // 本次加载内板块成分只复用内存缓存（归属回填 → 主线成分股），每次全量刷新从新开始
   clearTencentCache();
 
-  // 1. 全市场快照
-  //    注意：这里必须等快照完成（东财/腾讯数据源已确定）再拉板块。
-  //    曾尝试把 fetchBoards 提前并行发起，结果快照降级腾讯、板块却走了东财（BK 代码），
-  //    两源混用导致腾讯快照行没有 f100/f103 板块归属、主线匹配 0 只、候选全空。
-  onProgress({ phase: 'snapshot', pct: 2, text: '拉取全市场行情…' });
-  const rows = await fetchSnapshot({
+  // 1~3. 快照 / 板块 / 指数与涨跌停池
+  //
+  // 两种路径：
+  // A. 已处于东财冷却期（本次确定走腾讯备用源）：快照、板块、指数三者都走腾讯，
+  //    数据源已锁定同源，互不依赖 → 全部并行，首次打开少等 5~10 秒。
+  //    东财涨跌停池（push2ex）在此模式下不可达，跳过不请求；市场情绪自动改用
+  //    快照广度里的涨跌停家数兜底（见 market.js sentimentScore）。
+  // B. 东财可用：必须「先快照（确定数据源与可用性）→ 再串行拉同源板块 → 指数/涨跌停池」。
+  //    曾尝试把 fetchBoards 与快照并行发起，结果快照降级腾讯、板块却走了东财 BK，
+  //    两源混用导致腾讯快照行没有 f100/f103、主线匹配 0 只、候选全空（v1.5.49 事故）。
+  const snapshotOpt = {
     fields: F_SNAP_LITE + ',f9,f10,f23,f21,f62,f100,f103',
     limit: 6,
     onPage: (done, total) => {
@@ -131,26 +136,62 @@ export async function loadAll(opt = {}) {
         text: `校准生产行情（第 ${round}/${maxRounds} 轮）${done}/${total} 批`,
       });
     },
-  });
-  if (!rows.length) throw new Error('全市场行情为空，请检查网络');
-  onProgress({ phase: 'snapshot', pct: 40, text: `已获取 ${rows.length} 只股票` });
+  };
 
-  // 2. 板块（必须在快照确定数据源之后串行拉取，保证快照与板块同源）
-  //    快照为腾讯备用源时显式锁定 source='tencent'：不论中途 emUsable() 如何变化，
-  //    板块都走腾讯 pt 代码，杜绝「腾讯快照 + 东财 BK 板块」混源导致候选为空。
-  const snapshotTencent = rows.some((r) => r && r._provider === 'tencent');
-  onProgress({ phase: 'boards', pct: 42, text: '拉取概念与行业板块…' });
-  const boards = await fetchBoards({ limit: 6, source: snapshotTencent ? 'tencent' : undefined });
-  onProgress({ phase: 'boards', pct: 56, text: `已获取 ${boards.length} 个板块` });
+  let rows;
+  let boards;
+  let indexKl;
+  let ztPool;
+  let dtPool;
+  let snapshotTencent;
 
-  // 3. 指数 K 线 + 涨跌停池（并行）
-  onProgress({ phase: 'index', pct: 58, text: '拉取指数与涨跌停数据…' });
-  const [indexKl, ztPool, dtPool] = await Promise.all([
-    fetchIndexKline('1.000001', 250).catch(() => null),
-    fetchLimitPool('up', dateStr).catch(() => ({ total: 0, pool: [] })),
-    fetchLimitPool('down', dateStr).catch(() => ({ total: 0, pool: [] })),
-  ]);
-  onProgress({ phase: 'index', pct: 64, text: '指数与涨跌停数据就绪' });
+  if (!isEastmoneyUsable()) {
+    onProgress({ phase: 'snapshot', pct: 2, text: '拉取全市场行情…' });
+    const [rowsR, boardsR, indexR] = await Promise.all([
+      fetchSnapshot(snapshotOpt).then((r) => {
+        onProgress({ phase: 'snapshot', pct: 40, text: `已获取 ${r.length} 只股票` });
+        return r;
+      }),
+      fetchBoards({ limit: 6, source: 'tencent' }).then((b) => {
+        onProgress({ phase: 'boards', pct: 56, text: `已获取 ${b.length} 个板块` });
+        return b;
+      }),
+      fetchIndexKline('1.000001', 250).catch(() => null).then((k) => {
+        onProgress({ phase: 'index', pct: 64, text: '指数与涨跌停数据就绪' });
+        return k;
+      }),
+    ]);
+    rows = rowsR;
+    boards = boardsR;
+    indexKl = indexR;
+    ztPool = { total: 0, pool: [] };
+    dtPool = { total: 0, pool: [] };
+    if (!rows.length) throw new Error('全市场行情为空，请检查网络');
+    snapshotTencent = true;
+  } else {
+    // 1) 全市场快照
+    onProgress({ phase: 'snapshot', pct: 2, text: '拉取全市场行情…' });
+    rows = await fetchSnapshot(snapshotOpt);
+    if (!rows.length) throw new Error('全市场行情为空，请检查网络');
+    onProgress({ phase: 'snapshot', pct: 40, text: `已获取 ${rows.length} 只股票` });
+
+    // 2) 板块（快照确定数据源之后串行拉取，保证快照与板块同源）
+    //    快照为腾讯备用源时显式锁定 source='tencent'：不论中途 emUsable() 如何变化，
+    //    板块都走腾讯 pt 代码，杜绝「腾讯快照 + 东财 BK 板块」混源导致候选为空。
+    snapshotTencent = rows.some((r) => r && r._provider === 'tencent');
+    onProgress({ phase: 'boards', pct: 42, text: '拉取概念与行业板块…' });
+    boards = await fetchBoards({ limit: 6, source: snapshotTencent ? 'tencent' : undefined });
+    onProgress({ phase: 'boards', pct: 56, text: `已获取 ${boards.length} 个板块` });
+
+    // 3) 指数 K 线 + 涨跌停池（并行）
+    onProgress({ phase: 'index', pct: 58, text: '拉取指数与涨跌停数据…' });
+    [indexKl, ztPool, dtPool] = await Promise.all([
+      fetchIndexKline('1.000001', 250).catch(() => null),
+      snapshotTencent ? Promise.resolve({ total: 0, pool: [] }) : fetchLimitPool('up', dateStr).catch(() => ({ total: 0, pool: [] })),
+      snapshotTencent ? Promise.resolve({ total: 0, pool: [] }) : fetchLimitPool('down', dateStr).catch(() => ({ total: 0, pool: [] })),
+    ]);
+    onProgress({ phase: 'index', pct: 64, text: '指数与涨跌停数据就绪' });
+  }
 
   // 3.5 备用行情源（腾讯）：快照行不带板块归属字段（f100/f103），
   //     需从板块成分股反查回填，否则主线门槛匹配不到任何个股。

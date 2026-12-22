@@ -637,6 +637,26 @@ export async function fetchList(fs, fields, opt = {}) {
   return uniq;
 }
 
+/** 当前是否处于东财可用状态（供 engine 判断能否走腾讯备用源并行快路径） */
+export function isEastmoneyUsable() {
+  return emUsable();
+}
+
+/**
+ * 东财可达性快速探测：单次轻量请求（3 秒超时、不重试、不走转发/JSONP）。
+ * 冷却期结束后先用它确认东财这条线通不通，不通立刻降级腾讯；
+ * 避免网络不通时每次冷启动都要白等一轮 12 秒级超时 + 多次重试（实测约 10 秒）。
+ */
+async function probeEastmoney() {
+  try {
+    const url = `${HOST_PUSH}/api/qt/ulist.np/get?${BASE}&secids=1.000001&fields=f2,f3,f12,f14`;
+    const j = await fetchJSON(rewriteHost(url, 0, PRODUCTION_MIRRORS), 3000);
+    return !!(j && j.data);
+  } catch (e) {
+    return false;
+  }
+}
+
 /**
  * 全市场快照（对外入口）。
  * 优先东财生产镜像；东财整体不可达时自动降级到腾讯备用源，
@@ -645,6 +665,10 @@ export async function fetchList(fs, fields, opt = {}) {
 export async function fetchSnapshot(opt = {}) {
   const txOpt = { ...opt, limit: Math.max(opt.limit || 0, TENCENT_CONCURRENCY) };
   if (!emUsable()) return fetchTencentSnapshot(txOpt);
+  if (!(await probeEastmoney())) {
+    markEmDown();
+    return fetchTencentSnapshot(txOpt);
+  }
   try {
     const rows = await fetchSnapshotEastmoney(opt);
     markEmUp();

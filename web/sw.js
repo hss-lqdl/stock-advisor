@@ -4,18 +4,18 @@
         断网或弱网时仍能打开界面。
    注意：行情数据来自东方财富接口，不走本 SW，永远实时。
 
-   【缓存策略：网络优先（重要）】
-   本 App 是局域网/托管型工具，网络几乎总是可用。
-   若采用「缓存优先」，用户一旦把 PWA 装到主屏，
-   后续所有代码更新都会被旧缓存挡住，永远跑旧版本（实测踩过此坑）。
-   因此统一采用 network-first：先取网络最新版并回写缓存，
-   网络失败时才回退到缓存（离线兜底）。
+   【缓存策略：缓存优先 + 版本号更新（v1.5.52 起）】
+   同源静态资源优先读本地缓存，打开页面不再等网络，提速明显。
+   旧版本代码被缓存钉死的问题由 VERSION 版本化缓存解决：
+   - 每次改动 web/ 下的文件都必须 bump VERSION（见 CHANGELOG 开头规则）；
+   - 新 SW install 时 cache:'reload' 拉一份全新文件写入新缓存，activate 删除旧缓存；
+   - main.js registerSW 检测到新 SW 会 SKIP_WAITING 并在 controllerchange 时自动刷新一次。
 
    生效条件：仅在 https 或 localhost/127.0.0.1 下注册成功
             （局域网 http://192.168.x.x 不是 secure context，无法注册）
    ============================================================ */
 
-const VERSION = 'v1.5.51';
+const VERSION = 'v1.5.52';
 const CACHE = 'stock-advisor-' + VERSION;
 
 /* 预缓存清单：App 外壳全部静态资源 */
@@ -93,6 +93,14 @@ self.addEventListener('activate', (event) => {
 
 /* ---------------- 请求拦截 ---------------- */
 
+/* 【缓存策略：缓存优先（stale-while-revalidate 思路，配合版本号更新）】
+   v1.5.52 起改回缓存优先：
+   - 打开页面时同源静态资源（HTML/JS/CSS/图标）全部直接从本地 Cache Storage 读取，
+     不再每次打开都先等一轮网络（GitHub Pages 在国内时快时慢，一次打开要等十几到几十个请求）。
+   - 新版本靠 VERSION 变更触发 SW 更新：新 SW install 时用 cache:'reload' 拉一份全新文件进新缓存，
+     activate 清掉旧版本缓存，再 SKIP_WAITING → clients.claim() → 页面 controllerchange 自动 reload
+     一次拿到新版（见 main.js registerSW）。
+   - 缓存里没有的请求才走网络；离线且无缓存才返回 503。 */
 self.addEventListener('fetch', (event) => {
   const req = event.request;
 
@@ -101,21 +109,21 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // 只处理同源请求（东方财富接口是跨域的，直接放行给网络）
+  // 只处理同源请求（行情接口是跨域的，直接放行给网络）
   if (url.origin !== self.location.origin) return;
 
-  // 导航请求：网络优先，失败回退缓存（保证能更新到新版本）
+  // 导航请求：优先返回缓存的 index.html（秒开），没有缓存再走网络
   if (req.mode === 'navigate') {
     event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      const hit = (await cache.match('./index.html')) || (await cache.match('./'));
+      if (hit) return hit;
       try {
         const fresh = await fetch(req);
-        const cache = await caches.open(CACHE);
-        cache.put('./index.html', fresh.clone()).catch(() => {});
+        if (fresh && fresh.status === 200) cache.put('./index.html', fresh.clone()).catch(() => {});
         return fresh;
       } catch (e) {
-        const cache = await caches.open(CACHE);
-        const hit = (await cache.match('./index.html')) || (await cache.match('./'));
-        return hit || new Response('离线且无缓存', {
+        return new Response('离线且无缓存', {
           status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         });
       }
@@ -123,10 +131,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 静态资源：网络优先，失败回退缓存。
-  // 不用「缓存优先」的原因见文件头注释：会把旧 JS 永久钉死在用户设备上。
+  // 同源静态资源：缓存优先，未命中再走网络并回写缓存
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
+    const hit = await cache.match(req, { ignoreSearch: true });
+    if (hit) return hit;
     try {
       const fresh = await fetch(req);
       if (fresh && fresh.status === 200 && fresh.type === 'basic') {
@@ -134,8 +143,6 @@ self.addEventListener('fetch', (event) => {
       }
       return fresh;
     } catch (e) {
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
       return new Response('离线', {
         status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       });

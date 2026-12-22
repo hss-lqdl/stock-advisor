@@ -2013,11 +2013,17 @@ async function testApiOffline() {
   eq(calibratedRows.find((row) => row.f12 === '000001')?.f2, 12.08,
     '全市场快照用生产行情覆盖 push2test 的错误价格');
   eq(calibratedRows.length, 2, '无有效价格和涨跌幅的非交易记录不进入快照统计');
-  const quoteRequest = snapshotRequestUrls.find((requestUrl) =>
+  // 东财探测（先发一次 1.000001 的轻量请求）不算报价校准请求
+  const ulistRequests = snapshotRequestUrls.filter((requestUrl) =>
     requestUrl.pathname.endsWith('/api/qt/ulist.np/get'),
+  );
+  const quoteRequest = ulistRequests.find((requestUrl) =>
+    requestUrl.searchParams.get('secids') !== '1.000001',
   );
   eq(quoteRequest && quoteRequest.searchParams.get('secids'), '0.301050,0.000001',
     '生产报价只校准具有有效行情的证券');
+  eq(ulistRequests[0] && ulistRequests[0].searchParams.get('secids'), '1.000001',
+    '东财主源使用前先做一次轻量可达性探测');
   eq(snapshotRequestUrls.some((requestUrl) => requestUrl.pathname.endsWith('/api/qt/clist/get')), true,
     '全市场股票清单通过 clist 接口获取');
   ok(snapshotRequestUrls.filter((requestUrl) =>
@@ -2473,6 +2479,7 @@ async function testTencentOffline() {
     near(moutai.f6, 1.8e9, 1e-3, '降级快照成交额来自腾讯 qt');
     eq(moutai.f14, 'MOUTAI', '降级快照名称来自腾讯');
     eq(snap.every((r) => r._provider === 'tencent'), true, '降级快照行带 tencent 来源标记');
+    eq(emHostsSeen.length, 1, '东财轻量探测失败一次即降级，不再整轮重试各镜像');
     eq(emHostsSeen.length > 0, true, '降级前确认尝试过东财生产镜像');
     eq(emHostsSeen.every((h) => h !== 'push2test.eastmoney.com'), true, '降级尝试不触碰 push2test 测试镜像');
 
