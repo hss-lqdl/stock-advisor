@@ -243,7 +243,7 @@ function renderMainlineBrief(result) {
   const card = el('div', { class: 'card today-mainline' });
   card.append(el('div', { class: 'card-hd' }, [
     el('div', { class: 'card-title', text: '近一周主线（Top 6）' }),
-    el('div', { class: 'card-sub', text: '按 5 日强度 · 成交额前 5 股' }),
+    el('div', { class: 'card-sub', text: '按 5 日强度 · 换手率前 5 股' }),
   ]));
 
   const list = el('div');

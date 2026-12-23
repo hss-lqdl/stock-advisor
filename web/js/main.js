@@ -173,18 +173,22 @@ async function restoreSlim() {
   }
 }
 
-/** 旧版精简缓存没有成分股时，用本地快照补齐今日页主线展示。 */
+/** 旧版精简缓存没有成分股（或成分股还是旧版成交额排序、缺 turnover 字段）时，用本地快照补齐今日页主线展示。 */
 async function hydrateMainlineStocks(result) {
   if (!result || !result.ml || !Array.isArray(result.ml.top) || !result.ml.top.length) return false;
-  const hasStocks = (result.mainlineStocks || []).some((board) =>
-    Array.isArray(board.stocks) && board.stocks.length > 0,
+  const cachedStocks = (result.mainlineStocks || []).flatMap((board) =>
+    (Array.isArray(board && board.stocks) ? board.stocks : []),
   );
+  const hasStocks = cachedStocks.length > 0 && cachedStocks.every((stock) => stock
+    && Object.prototype.hasOwnProperty.call(stock, 'turnover'));
   if (hasStocks) return false;
 
   const cached = await restoreFromCache();
   if (!cached || !Array.isArray(cached.rows) || !cached.rows.length) return false;
-  result.mainlineStocks = topBoardConstituents(cached.rows.map(normalizeStock), result.ml);
-  return result.mainlineStocks.some((board) => board.stocks.length > 0);
+  const rebuilt = topBoardConstituents(cached.rows.map(normalizeStock), result.ml);
+  if (!rebuilt.some((board) => board.stocks.length > 0)) return false;
+  result.mainlineStocks = rebuilt;
+  return true;
 }
 
 /** 保存精简结果（去掉 Map/Set 与全量 scored，控制体积） */

@@ -760,7 +760,7 @@ async function fetchBoardsEastmoney(opt = {}) {
   return [...tag(concepts, 'concept'), ...tag(industries, 'industry')];
 }
 
-/** 按板块代码获取其成分股，首屏即按成交额排序。BK 开头走东财，pt 开头走腾讯备用源。 */
+/** 按板块代码获取其成分股，首屏即按换手率降序排序。BK 开头走东财，pt 开头走腾讯备用源。 */
 export function fetchBoardConstituents(boardCode, opt = {}) {
   const code = String(boardCode || '').trim();
   if (/^pt[0-9A-Za-z]+$/.test(code)) return fetchTencentBoardConstituents(code, opt);
@@ -771,7 +771,7 @@ export function fetchBoardConstituents(boardCode, opt = {}) {
     limit: opt.limit || 1,
     timeout: opt.timeout,
     retry: opt.retry,
-    sortField: 'f6',
+    sortField: 'f8',
   });
 }
 

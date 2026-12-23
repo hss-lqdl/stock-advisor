@@ -747,25 +747,39 @@ async function testMainline() {
       name: `股票${boardIndex}-${stockIndex}`,
       concepts: stockIndex === 5 ? '' : board.f14,
       industry: stockIndex === 5 ? board.f14 + 'Ⅱ' : '',
-      amount: (stockIndex + 1) * 100,
+      // 成交额与换手率刻意反向：成交额最高（600000）的换手率最低，必须被排除
+      amount: (6 - stockIndex) * 100,
+      turnover: stockIndex === 5 ? 99 : (stockIndex + 1) * 10,
       chgPct: stockIndex,
     })),
   );
   const constituents = M.topBoardConstituents(boardStocks, boardMl);
   eq(constituents.length, 6, '主线成分股只返回 Top6 板块');
   ok(constituents.every((board) => board.stocks.length === 5), '每个板块最多展示 5 只成分股');
-  eq(constituents[0].stocks[0].code, '600005', '板块成分股按成交额降序排列');
+  eq(constituents[0].stocks[0].code, '600005', '板块成分股按换手率降序排列（行业罗马后缀匹配到的最高换手股）');
+  ok(constituents[0].stocks.every((stock, i, arr) => i === 0 || arr[i - 1].turnover >= stock.turnover),
+    '板块成分股换手率顺序正确');
+  ok(!constituents[0].stocks.some((stock) => stock.code === '600000'),
+    '成交额最高但换手率最低的成分股不再进入前 5');
   ok(constituents[0].stocks.some((stock) => stock.code === '600005'), '行业罗马数字后缀可匹配板块');
   const rankedMembers = M.rankBoardConstituents(
     { name: '板块代码匹配' },
-    Array.from({ length: 7 }, (_, i) => ({
+    Array.from({ length: 8 }, (_, i) => ({
       code: String(600100 + i), name: `成员${i}`, amount: (i + 1) * 10,
+      turnover: i === 7 ? NaN : (i + 1) * 5,
     })),
   );
-  eq(rankedMembers.stocks.length, 5, '按板块代码取得成员后仍只保留成交额前 5 股');
-  eq(rankedMembers.stocks[0].code, '600106', '直接板块成分按成交额降序');
-  ok(rankedMembers.stocks.every((stock, i, arr) => i === 0 || arr[i - 1].amount >= stock.amount),
-    '直接板块成分股成交额顺序正确');
+  eq(rankedMembers.stocks.length, 5, '按板块代码取得成员后仍只保留换手率前 5 股');
+  eq(rankedMembers.stocks[0].code, '600106', '直接板块成分按换手率降序');
+  ok(rankedMembers.stocks.every((stock, i, arr) => i === 0 || arr[i - 1].turnover >= stock.turnover),
+    '直接板块成分股换手率顺序正确');
+  ok(!rankedMembers.stocks.some((stock) => stock.code === '600107'),
+    '换手率缺失（NaN）的成分股排在最后，不进入前 5');
+  const tieBoard = M.rankBoardConstituents(
+    { name: '并列换手' },
+    [{ code: '600202', name: '乙', turnover: 5 }, { code: '600201', name: '甲', turnover: 5 }],
+  );
+  eq(tieBoard.stocks[0].code, '600201', '换手率并列时按代码升序，结果稳定');
   const romanBoard = M.topBoardConstituents(
     [{ code: '600099', name: '白酒股', industry: '白酒Ⅲ', amount: 100 }],
     { top: [{ name: '白酒Ⅲ' }] },
@@ -2161,7 +2175,7 @@ async function testApiOffline() {
   }
   const boardUrl = new URL(boardRequestUrl);
   eq(boardUrl.searchParams.get('fs'), 'b:BK1307', '板块成分股使用板块代码查询');
-  eq(boardUrl.searchParams.get('fid'), 'f6', '板块成分接口按成交额排序');
+  eq(boardUrl.searchParams.get('fid'), 'f8', '板块成分接口按换手率排序');
   eq(boardUrl.searchParams.get('pn'), '1', '板块成分查询只请求首屏');
   eq(boardRows.length, 100, '大板块首屏返回 100 个成分候选供前五筛选');
   let invalidBoardError = null;
@@ -2873,9 +2887,10 @@ async function testLive() {
     boardConstituents.map(({ board, rows }) => `${board.name}:${rows.length}`).join(' / '));
   ok(boardConstituents.every(({ board, rows }) => {
     const ranked = M.rankBoardConstituents(board, rows.map(U.normalizeStock)).stocks;
+    const turnOf = (stock) => (Number.isFinite(stock.turnover) ? stock.turnover : -Infinity);
     return ranked.length === 5 && ranked.every((stock, i) =>
-      i === 0 || ranked[i - 1].amount >= stock.amount);
-  }), 'Top 6 每个板块展示成交额前 5 股');
+      i === 0 || turnOf(ranked[i - 1]) >= turnOf(stock));
+  }), 'Top 6 每个板块展示换手率前 5 股');
 
   // 3. 建池
   const { pool } = U.buildUniverse(rows, { capital: 50000, maxPicks: 5 });

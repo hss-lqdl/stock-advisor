@@ -226,7 +226,7 @@ export function annotatePool(pool, ml) {
   };
 }
 
-/** 为近一周 Top 6 板块选取成交额靠前的 5 只成分股。 */
+/** 为近一周 Top 6 板块选取换手率最高的 5 只成分股。 */
 export function topBoardConstituents(stocks, ml) {
   const boards = ml.top.slice(0, 6);
   const members = new Map(boards.map((board) => [board.name, new Map()]));
@@ -247,6 +247,7 @@ export function topBoardConstituents(stocks, ml) {
           price: stock.price,
           chgPct: stock.chgPct,
           amount: stock.amount,
+          turnover: stock.turnover,
         });
       }
     }
@@ -255,7 +256,7 @@ export function topBoardConstituents(stocks, ml) {
   return boards.map((board) => rankBoardConstituents(board, [...members.get(board.name).values()]));
 }
 
-/** 对已确认属于某板块的股票按成交额排序并保留前五名。 */
+/** 对已确认属于某板块的股票按换手率降序排序并保留前五名。 */
 export function rankBoardConstituents(board, stocks) {
   const constituents = (stocks || [])
     .filter((stock) => stock && stock.code && stock.name)
@@ -265,11 +266,12 @@ export function rankBoardConstituents(board, stocks) {
       price: stock.price,
       chgPct: stock.chgPct,
       amount: stock.amount,
+      turnover: stock.turnover,
     }));
   constituents.sort((a, b) => {
-    const amountA = Number.isFinite(a.amount) ? a.amount : -Infinity;
-    const amountB = Number.isFinite(b.amount) ? b.amount : -Infinity;
-    return amountB - amountA || a.code.localeCompare(b.code);
+    const turnA = Number.isFinite(a.turnover) ? a.turnover : -Infinity;
+    const turnB = Number.isFinite(b.turnover) ? b.turnover : -Infinity;
+    return turnB - turnA || a.code.localeCompare(b.code);
   });
   return { name: board.name, stocks: constituents.slice(0, 5) };
 }
